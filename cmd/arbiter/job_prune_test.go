@@ -346,3 +346,84 @@ func TestCompletedPruneCandidatesUseRetentionIndex(t *testing.T) {
 		t.Fatalf("completed prune query requires a temp sort:\n%s", joined)
 	}
 }
+
+// TestOutputRetentionIsExactlySevenDaysAndLedgerKeepsTen pins the two-window
+// design: outputs are removable after seven days, but the job ledger keeps its
+// native ten-day lifecycle (owner 2026-12-28: outputs/logs >7d may go; metadata
+// retirement was NOT accelerated).
+func TestOutputRetentionIsExactlySevenDaysAndLedgerKeepsTen(t *testing.T) {
+	if outputRetention != 7*24*time.Hour {
+		t.Fatalf("outputRetention = %s, want exactly 7 days", outputRetention)
+	}
+	if jobRetention != 10*24*time.Hour {
+		t.Fatalf("jobRetention = %s, want native 10 days unchanged", jobRetention)
+	}
+	if d := nowTS() - pruneCutoff(outputRetention); d < outputRetention.Seconds()-1 || d > outputRetention.Seconds()+1 {
+		t.Fatalf("pruneCutoff(outputRetention) is not now-7d: delta %v", d)
+	}
+}
+
+// TestPruneOldJobOutputsBoundaryAndLedgerUntouched proves with synthetic fixtures
+// that the output-only pass removes the 7d+1h output dir, keeps the 7d-1h dir,
+// and leaves EVERY ledger row (the pruned job's included) intact.
+func TestPruneOldJobOutputsBoundaryAndLedgerUntouched(t *testing.T) {
+	store, outputDir := newTestStore(t)
+	outside := mustCreateTerminalJob(t, store, "m", "t", "completed", outputRetention+time.Hour)
+	inside := mustCreateTerminalJob(t, store, "m", "t", "completed", outputRetention-time.Hour)
+	for _, id := range []string{outside.ID, inside.ID} {
+		dir := filepath.Join(outputDir, "jobs", id)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "out.txt"), []byte(id), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	removed, err := store.PruneOldJobOutputs(outputDir)
+	if err != nil || removed != 1 {
+		t.Fatalf("PruneOldJobOutputs = %d, %v; want exactly 1", removed, err)
+	}
+	if _, err := os.Stat(filepath.Join(outputDir, "jobs", outside.ID)); !os.IsNotExist(err) {
+		t.Fatalf("7d+1h output dir still present")
+	}
+	if _, err := os.Stat(filepath.Join(outputDir, "jobs", inside.ID)); err != nil {
+		t.Fatalf("7d-1h output dir removed: %v", err)
+	}
+	// The decisive property: the ledger row for the pruned-output job SURVIVES.
+	if _, err := store.GetJob(outside.ID); err != nil {
+		t.Fatalf("ledger row was deleted by the output-only pass: %v", err)
+	}
+	if _, err := store.GetJob(inside.ID); err != nil {
+		t.Fatalf("7d-1h row removed: %v", err)
+	}
+}
+
+// TestPruneOldJobOutputsKeepsDirWithCanonicalReference proves the canonical
+// guard still protects an expired output dir when a newer job points at it.
+func TestPruneOldJobOutputsKeepsDirWithCanonicalReference(t *testing.T) {
+	store, outputDir := newTestStore(t)
+	outside := mustCreateTerminalJob(t, store, "m", "t", "completed", outputRetention+time.Hour)
+	follower, err := store.CreateJob("m", "t", json.RawMessage(`{"prompt":"f"}`), 1)
+	if err != nil {
+		t.Fatalf("create follower: %v", err)
+	}
+	store.mu.Lock()
+	_, err = store.db.Exec(`UPDATE jobs SET canonical_job_id = ? WHERE id = ?`, outside.ID, follower.ID)
+	store.mu.Unlock()
+	if err != nil {
+		t.Fatalf("set canonical: %v", err)
+	}
+	dir := filepath.Join(outputDir, "jobs", outside.ID)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "out.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if _, err := store.PruneOldJobOutputs(outputDir); err != nil {
+		t.Fatalf("prune outputs: %v", err)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("output dir with canonical reference was removed: %v", err)
+	}
+}

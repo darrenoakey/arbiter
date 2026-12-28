@@ -217,6 +217,59 @@ func (s *Store) removePrunedJobDirs(ids []string, outputDir string) {
 	}
 }
 
+// outputRetention is how long on-disk job OUTPUT DIRECTORIES for terminal jobs
+// are kept. Owner direction 2026-12-28: "any job outputs older than 1 week can
+// go". This is deliberately shorter than jobRetention: outputs are removable
+// after seven days while the job LEDGER rows (jobs, dedup_cache,
+// job_idempotency) keep their native ten-day lifecycle. Only directories are
+// removed by the output pass; it never issues a DELETE.
+const outputRetention = 7 * 24 * time.Hour
+
+// PruneOldJobOutputs removes the on-disk output directories of terminal jobs
+// older than outputRetention WITHOUT deleting any database row. It reuses the
+// native pruner's candidate selection, live-follower guard, canonical-reference
+// guard and batch bound, so it is the same single owner acting under the same
+// locks with the same rules — it simply stops short of touching the ledger.
+// Returns the number of output directories removed.
+func (s *Store) PruneOldJobOutputs(outputDir string) (int, error) {
+	if outputDir == "" {
+		return 0, nil
+	}
+	cutoff := pruneCutoff(outputRetention)
+	ids, err := s.selectPruneCandidates(cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return s.removeOldOutputDirs(ids, outputDir), nil
+}
+
+// removeOldOutputDirs removes each candidate's output directory only when no
+// remaining row still references it via canonical_job_id. It is a pure
+// filesystem operation: no ledger row is ever deleted here.
+func (s *Store) removeOldOutputDirs(ids []string, outputDir string) int {
+	removed := 0
+	for _, id := range ids {
+		n, err := s.CountCanonicalReferences(id)
+		if err != nil {
+			slog.Warn("job output prune: count canonical refs failed", "job_id", id, "error", err)
+			continue
+		}
+		if n > 0 {
+			// A newer cache-hit job still points at this original's output paths.
+			continue
+		}
+		dir := filepath.Join(outputDir, "jobs", id)
+		if err := os.RemoveAll(dir); err != nil && !os.IsNotExist(err) {
+			slog.Warn("job output prune: remove output dir failed", "dir", dir, "error", err)
+			continue
+		}
+		if !os.IsNotExist(err) {
+			removed++
+		}
+	}
+	return removed
+}
+
 // RunJobPruner deletes terminal jobs older than jobRetention on an interval.
 // The first pass is delayed so a huge backlog cannot block ListenAndServe past
 // the deploy health window; subsequent passes run every `every`.
@@ -225,6 +278,13 @@ func RunJobPruner(ctxDone <-chan struct{}, store *Store, outputDir string, every
 		every = time.Minute
 	}
 	runOnce := func() {
+		// Output-only pass first: seven-day output retention under the same owner,
+		// leaving the ledger rows for the native ten-day pass below.
+		if n, err := store.PruneOldJobOutputs(outputDir); err != nil {
+			slog.Warn("job output prune failed", "error", err)
+		} else if n > 0 {
+			slog.Info("job output prune", "removed_dirs", n, "retention", outputRetention.String())
+		}
 		n, err := store.PruneOldJobs(jobRetention, outputDir)
 		if err != nil {
 			slog.Warn("job prune failed", "error", err)
