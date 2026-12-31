@@ -1,6 +1,8 @@
 package qwen4profile
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"slices"
@@ -86,8 +88,11 @@ func TestRuntimeBinaryFixedNonRedirected(t *testing.T) {
 	if err = os.WriteFile(path, []byte("synthetic only"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := RuntimeBinary(root); err != nil || got != path {
+	if got, err := runtimeBinaryLocation(root); err != nil || got != path {
 		t.Fatalf("%s %v", got, err)
+	}
+	if _, err := RuntimeBinary(root); err == nil {
+		t.Fatal("unattested tokenizer runtime accepted")
 	}
 	if err = os.Remove(path); err != nil {
 		t.Fatal(err)
@@ -129,5 +134,53 @@ func TestRuntimeEnvironmentBoundsFlashInferJobs(t *testing.T) {
 		if !slices.Equal(jobs, []string{"MAX_JOBS=2"}) {
 			t.Fatalf("expected exactly one profile-owned compiler limit, got %v", jobs)
 		}
+	}
+}
+
+func TestPinnedTokenizerFileIdentity(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(root, "fixture")
+	data := []byte("synthetic pinned bytes")
+	sum := sha256.Sum256(data)
+	pins := []pinnedFile{{"fixture", hex.EncodeToString(sum[:])}}
+	if err := verifyPinnedFiles(root, pins); err == nil {
+		t.Fatal("missing file accepted")
+	}
+	if err := os.WriteFile(file, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyPinnedFiles(root, pins); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("different"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyPinnedFiles(root, pins); err == nil {
+		t.Fatal("changed source accepted")
+	}
+	if err := os.WriteFile(file, data, 0666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(file, 0666); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyPinnedFiles(root, pins); err == nil {
+		t.Fatal("group writable source accepted")
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(root, "other")
+	if err := os.WriteFile(target, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, file); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyPinnedFiles(root, pins); err == nil {
+		t.Fatal("redirected source accepted")
 	}
 }

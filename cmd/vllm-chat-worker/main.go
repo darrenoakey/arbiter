@@ -129,12 +129,18 @@ func startVLLM() (startErr error) {
 		if err = profile.CheckLocalSnapshot(); err != nil {
 			return err
 		}
+		if err = profile.CheckTokenizerData(); err != nil {
+			return err
+		}
 		root, err := os.Getwd()
 		if err != nil {
 			return err
 		}
 		vllmBin, err = qwen4profile.RuntimeBinary(root)
 		if err != nil {
+			return err
+		}
+		if err = qwen4profile.VerifyRuntimeImportIdentity(vllmBin); err != nil {
 			return err
 		}
 		qwen = &profile
@@ -175,7 +181,13 @@ func startVLLM() (startErr error) {
 
 	log.Printf("Starting vllm serve on port %d: %s %s", vllmPort, vllmBin, strings.Join(args, " "))
 
-	vllmCmd = exec.Command(vllmBin, args...)
+	if qwen != nil {
+		// Explicit isolated interpreter: do not rely on an entrypoint shebang,
+		// ambient Python search path, or user site packages.
+		vllmCmd = exec.Command(filepath.Join(filepath.Dir(vllmBin), "python"), append([]string{"-I", "-B", vllmBin}, args...)...)
+	} else {
+		vllmCmd = exec.Command(vllmBin, args...)
+	}
 	vllmCmd.Stderr = os.Stderr
 	vllmCmd.Stdout = os.Stderr
 

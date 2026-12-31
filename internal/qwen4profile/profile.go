@@ -4,7 +4,10 @@
 package qwen4profile
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -16,7 +19,10 @@ import (
 const ModelID = "llm:qwen4-35b-a3b"
 const Profile = "qwen4-text"
 const Revision = "6d56278d78dcb541dbf2ed125ac9b60ce92d5b08"
-const RuntimeDir = ".venv-vllm-qwen4-0.36"
+
+// The immutable successor contains the reviewed vLLM upstream native tokenizer
+// merge 6874bfb4e0a7afbf19d3dccd6d8f34c15277c7b9, backported to 0.36.0.
+const RuntimeDir = ".venv-vllm-qwen4-0.36-native-6874bfb4"
 const ProfileKey = "VLLM_PROFILE"
 
 type Config struct {
@@ -107,10 +113,102 @@ func (c Config) CheckLocalSnapshot() error {
 	return nil
 }
 
-// RuntimeBinary returns only the dedicated, owner-installed venv entry
-// point. It does not establish wheel identity, native support or driver
-// compatibility; those are separate admission checks, never fallback.
+type pinnedFile struct{ path, sha string }
+
+// These bytes are the exact independently reviewed upstream backport (not
+// model-provided executable code). Whole-wheel provenance, native CPU parity,
+// and driver compatibility remain separate release admission requirements.
+var nativeTokenizerSourcePins = []pinnedFile{
+	{"lib/python3.12/site-packages/vllm/tokenizers/registry.py", "6e8cc72163eb82ec7aba7d99907e0fd6e594300c3fb17ecbb51d7945ce50ac99"},
+	{"lib/python3.12/site-packages/vllm/config/model.py", "99c82c066295c033ae6bdd0f3f780613f22766f095f345657e67d30faadb96cb"},
+	{"lib/python3.12/site-packages/vllm/tokenizers/qwen4.py", "77fa6f82c4625e8e4645afbb75010041702ed3c4885dce40462e42dbb69a58d8"},
+	{"lib/python3.12/site-packages/vllm/tokenizers/qwen4_encoding.py", "4688e39da1991ae0fa941c44a4c9cc03dd8e58fca34e2405f8e3ebb42d231be6"},
+	{"lib/python3.12/site-packages/vllm/renderers/qwen4.py", "8339cd4926e53da414f9ffa7de714e9d49a2f8c1a80f69003cb3e26d3e4b4081"},
+}
+
+var nativeTokenizerDataPins = []pinnedFile{
+	{"tiktoken.model", "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"},
+	{"tokenizer_config.json", "90841467a63592b448395e4ca4b1284a1d1acf8c1f8ca128a0b4772a02fbbb2c"},
+	{"processor_config.json", "33da6c14b3c366f671e6014f477330ff11296e4a9d19965a6ea4682418aa23dd"},
+}
+
+// CheckTokenizerData independently binds the local vocabulary and metadata
+// before the worker can launch, without importing checkpoint Python.
+func (c Config) CheckTokenizerData() error {
+	return verifyPinnedFiles(c.Model, nativeTokenizerDataPins)
+}
+
+func verifyPinnedFiles(root string, pins []pinnedFile) error {
+	const maxPinnedBytes = 8 << 20 // largest fixed vocabulary <5 MB
+	for _, pin := range pins {
+		path := filepath.Join(root, pin.path)
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil || resolved != path {
+			return fmt.Errorf("Qwen4 pinned file missing or redirected: %s", pin.path)
+		}
+		// Every parent within the dedicated immutable root is owner controlled.
+		for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+			info, e := os.Lstat(dir)
+			if e != nil || !info.IsDir() || !ownerControlled(info) {
+				return fmt.Errorf("Qwen4 pinned parent not owner-controlled: %s", pin.path)
+			}
+			if dir == root {
+				break
+			}
+			if filepath.Dir(dir) == dir {
+				return fmt.Errorf("Qwen4 pinned file outside expected root: %s", pin.path)
+			}
+		}
+		before, err := os.Lstat(path)
+		if err != nil || !before.Mode().IsRegular() || !ownerControlled(before) || before.Size() > maxPinnedBytes {
+			return fmt.Errorf("Qwen4 pinned file not trusted regular data: %s", pin.path)
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return fmt.Errorf("Qwen4 pinned file unreadable: %s", pin.path)
+		}
+		opened, openErr := f.Stat()
+		h := sha256.New()
+		n, hashErr := io.Copy(h, io.LimitReader(f, maxPinnedBytes+1))
+		after, afterErr := f.Stat()
+		closeErr := f.Close()
+		current, currentErr := os.Lstat(path)
+		if openErr != nil || hashErr != nil || afterErr != nil || closeErr != nil || currentErr != nil ||
+			!os.SameFile(before, opened) || !os.SameFile(before, after) || !os.SameFile(before, current) ||
+			before.Size() != n || before.Size() != after.Size() || before.Size() != current.Size() ||
+			before.ModTime() != after.ModTime() || before.ModTime() != current.ModTime() ||
+			before.Mode() != current.Mode() || hex.EncodeToString(h.Sum(nil)) != pin.sha {
+			return fmt.Errorf("Qwen4 pinned file identity mismatch: %s", pin.path)
+		}
+	}
+	return nil
+}
+
+// RuntimeBinary admits only the fixed dedicated versioned executable with
+// the exact native tokenizer sources. Never silently use the old runtime or
+// a model-provided tokenizer implementation.
 func RuntimeBinary(projectRoot string) (string, error) {
+	executable, err := runtimeBinaryLocation(projectRoot)
+	if err != nil {
+		return "", err
+	}
+	runtimeRoot := filepath.Dir(filepath.Dir(executable))
+	if runtimeRoot != nativeRuntimeRoot {
+		return "", fmt.Errorf("Qwen4 runtime root is not the approved Spark installation")
+	}
+	if err := verifyRuntimeManifest(runtimeRoot, runtimeManifestSHA); err != nil {
+		return "", err
+	}
+	if err := verifyPinnedFiles(runtimeRoot, nativeTokenizerSourcePins); err != nil {
+		return "", err
+	}
+	if err := verifySystemPython(); err != nil {
+		return "", err
+	}
+	return executable, nil
+}
+
+func runtimeBinaryLocation(projectRoot string) (string, error) {
 	root, err := filepath.EvalSymlinks(projectRoot)
 	if err != nil || !filepath.IsAbs(root) {
 		return "", fmt.Errorf("Qwen4 project root unavailable")
@@ -192,5 +290,5 @@ func RuntimeEnvironment(environ []string) []string {
 	// FlashInfer reads MAX_JOBS when constructing its Ninja command. Keep
 	// cold-load compilation bounded on Spark; inherited or adapter values
 	// must not override this profile-owned worker-child limit.
-	return append(out, "HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1", "VLLM_PLUGINS=", "PYTHONNOUSERSITE=1", "DO_NOT_TRACK=1", "VLLM_NO_USAGE_STATS=1", "TORCH_CUDA_ARCH_LIST=12.1", "MAX_JOBS=2")
+	return append(out, "HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1", "VLLM_PLUGINS=", "PYTHONNOUSERSITE=1", "PYTHONDONTWRITEBYTECODE=1", "DO_NOT_TRACK=1", "VLLM_NO_USAGE_STATS=1", "TORCH_CUDA_ARCH_LIST=12.1", "MAX_JOBS=2")
 }
