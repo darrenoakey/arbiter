@@ -1,6 +1,7 @@
 package main
 
 import (
+	"arbiter/internal/ninferprofile"
 	"arbiter/internal/qwen4profile"
 	"fmt"
 	"maps"
@@ -111,6 +112,17 @@ var forbiddenAdapterKeys = map[string]bool{
 }
 
 func validateAdapterParams(projectRoot, modelID string, config ModelConfig) error {
+	if isNInferModel(modelID) {
+		if len(config.WorkerCmd) != 1 || config.WorkerCmd[0] != filepath.Join(projectRoot, managedNInferWorker) ||
+			len(config.AdapterParams) != 0 || config.AutoDownload != "" || config.ModelPath != ninferprofile.CheckpointPath ||
+			(len(config.Placements) != 0 && (len(config.Placements) != 1 || config.Placements[0] != "spark")) ||
+			config.MaxInstances == nil || *config.MaxInstances < 0 || *config.MaxInstances > 1 ||
+			config.MaxConcurrent != ninferprofile.Concurrency || config.MemoryGB != 90 ||
+			(config.PressureIndex != nil && !finiteRange(*config.PressureIndex, 0.125, 1)) {
+			return fmt.Errorf("NInfer requires exact local fixed benchmark profile")
+		}
+		return nil
+	}
 	if modelID == qwen4profile.ModelID {
 		if len(config.WorkerCmd) != 1 || config.WorkerCmd[0] != filepath.Join(projectRoot, "vllm-chat-worker") {
 			return adapterParamError(qwen4profile.ProfileKey, fmt.Errorf("Qwen4 requires exact repository chat worker"))

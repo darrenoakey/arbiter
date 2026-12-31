@@ -49,7 +49,10 @@ func qwenValidBootID(id string) bool {
 }
 
 func qwenRecordValid(r qwenGenerationRecord) bool {
-	if r.Version != 1 || r.OwnerUID != os.Geteuid() || !qwenValidBootID(r.Boot) || !validQwenUnitName(r.Name) || r.MemoryGB < 80 || r.MemoryGB > 90 {
+	if r.Version != 1 || r.OwnerUID != os.Geteuid() || !qwenValidBootID(r.Boot) || !validManagedUnitName(r.Name) || r.MemoryGB < 80 || r.MemoryGB > 90 {
+		return false
+	}
+	if managedWorkerForUnit(r.Name) == managedNInferWorker && r.MemoryGB != 90 {
 		return false
 	}
 	if r.Phase == "pending" {
@@ -215,13 +218,34 @@ func (l *qwenGenerationLedger) write(r qwenGenerationRecord) error {
 	return l.dir.Sync()
 }
 func (l *qwenGenerationLedger) begin(name string, memory float64) error {
+	_, err := l.beginAdmission(name, memory)
+	return err
+}
+
+// Return whether this attempt owns (including uncertain write durability)
+// the new record. A different incumbent's reservation is not this attempt's.
+func (l *qwenGenerationLedger) beginAdmission(name string, memory float64) (bool, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.record != nil {
-		return fmt.Errorf("prior Qwen generation not retired")
+		return false, fmt.Errorf("prior Qwen generation not retired")
 	}
-	return l.write(qwenGenerationRecord{Version: 1, OwnerUID: os.Geteuid(), Boot: l.boot, Name: name, MemoryGB: memory, Phase: "pending"})
+	r := qwenGenerationRecord{Version: 1, OwnerUID: os.Geteuid(), Boot: l.boot, Name: name, MemoryGB: memory, Phase: "pending"}
+	err := l.write(r)
+	return l.record != nil && *l.record == r, err
 }
+
+// The caller's retained instance marker proves Start was never successful.
+// This is not a recovery route for an arbitrary pending record.
+func (l *qwenGenerationLedger) retireUnstarted(name string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.record == nil || l.record.Name != name || l.record.Phase != "pending" || l.record.Boot != l.boot {
+		return fmt.Errorf("unstarted managed generation ownership mismatch")
+	}
+	return l.retireLocked(name)
+}
+
 func (l *qwenGenerationLedger) bind(u *qwenManagedUnit) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -270,6 +294,9 @@ func (l *qwenGenerationLedger) markEmpty(u *qwenManagedUnit) error {
 func (l *qwenGenerationLedger) retire(name string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.retireLocked(name)
+}
+func (l *qwenGenerationLedger) retireLocked(name string) error {
 	if l.record == nil || l.record.Name != name {
 		return fmt.Errorf("Qwen retirement ownership mismatch")
 	}

@@ -144,7 +144,7 @@ func (u *qwenManagedUnit) memorySample(project string, observation perProcessVRA
 	if e != nil {
 		return s
 	}
-	if m, ok := before[u.receipt.mainPID]; ok && m.birth == u.mainStart && u.current(filepath.Join(project, "vllm-chat-worker")) {
+	if m, ok := before[u.receipt.mainPID]; ok && m.birth == u.mainStart && u.current(filepath.Join(project, managedWorkerForUnit(u.name))) {
 		s.pid = m.pid
 	}
 	gpu, complete := qwenMemberVRAM(observation, before)

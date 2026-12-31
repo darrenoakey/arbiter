@@ -32,7 +32,7 @@ func checkQwenSystemdRuntime() error {
 }
 
 func qwenShowUnit(ctx context.Context, name string) (qwenUnitReceipt, error) {
-	if !validQwenUnitName(name) {
+	if !validManagedUnitName(name) {
 		return qwenUnitReceipt{}, fmt.Errorf("invalid Qwen unit identity")
 	}
 	args := []string{"--user", "show", "--no-pager", "--property=" + strings.Join(qwenUnitProperties, ","), "--", name}
@@ -95,6 +95,9 @@ func qwenCheckProcess(r qwenUnitReceipt, worker string) (string, error) {
 // Open the kill control for permission only, without writing; runtime owner
 // must first qualify a harmless managed service before production activation.
 func (u *qwenManagedUnit) bind(worker string) error {
+	if !validManagedUnitName(u.name) || filepath.Base(worker) != managedWorkerForUnit(u.name) {
+		return fmt.Errorf("managed worker/unit mismatch")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	for {
@@ -143,7 +146,7 @@ func (u *qwenManagedUnit) bind(worker string) error {
 }
 
 func (u *qwenManagedUnit) current(worker string) bool {
-	if u == nil || u.dir == nil {
+	if u == nil || u.dir == nil || !validManagedUnitName(u.name) || filepath.Base(worker) != managedWorkerForUnit(u.name) {
 		return false
 	}
 	start, err := qwenCheckProcess(u.receipt, worker)
@@ -360,7 +363,7 @@ func recoverQwenEmptyGeneration(r qwenGenerationRecord) bool {
 func recoverQwenGeneration(r qwenGenerationRecord, project string, ledger *qwenGenerationLedger) bool {
 	u := &qwenManagedUnit{name: r.Name}
 	if r.Phase == "pending" {
-		if err := u.bind(filepath.Join(project, "vllm-chat-worker")); err != nil {
+		if err := u.bind(filepath.Join(project, managedWorkerForUnit(r.Name))); err != nil {
 			return false
 		}
 		if err := ledger.bind(u); err != nil {
@@ -424,7 +427,7 @@ func qwenManagedCgroupMember(group string) bool {
 	}
 	parts := strings.Split(strings.TrimPrefix(group, "0::/"), "/")
 	for _, part := range parts {
-		if validQwenUnitName(part) {
+		if validManagedUnitName(part) {
 			return true
 		}
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"arbiter/internal/ninferprofile"
 	"arbiter/internal/qwen4profile"
 	"crypto/sha256"
 	"encoding/json"
@@ -36,6 +37,19 @@ type qwenWorkerLaunch struct {
 }
 
 func isQwenProfileModel(modelID string) bool { return modelID == qwen4profile.ModelID }
+func isNInferModel(modelID string) bool      { return modelID == ninferprofile.ModelID }
+func isManagedNativeModel(modelID string) bool {
+	return isQwenProfileModel(modelID) || isNInferModel(modelID)
+}
+func managedWorkerForModel(modelID string) string {
+	if isQwenProfileModel(modelID) {
+		return managedQwenWorker
+	}
+	if isNInferModel(modelID) {
+		return managedNInferWorker
+	}
+	return ""
+}
 
 func qwenLaunchFingerprint(cfg ModelConfig) ([32]byte, error) {
 	// Encode the settings that affect the launched worker and its retained
@@ -65,7 +79,7 @@ func qwenLaunchChanged(before, after ModelConfig) bool {
 // authority set/revoked by the manager under both locks.
 func (inst *Instance) workerExecutionConfigLocked() (ModelConfig, error) {
 	retained := ModelConfig{WorkerCmd: cloneStrings(inst.workerCmd), AdapterParams: cloneAdapterParams(inst.adapterParams)}
-	if !isQwenProfileModel(inst.ModelID) {
+	if !isManagedNativeModel(inst.ModelID) {
 		return retained, nil
 	}
 	if inst.qwenRegistration != qwenRegistered || inst.manager == nil || inst.manager.config == nil || inst.host != LocalHost {
@@ -90,7 +104,7 @@ func (inst *Instance) workerExecutionConfigLocked() (ModelConfig, error) {
 }
 
 func (inst *Instance) qwenWorkerCurrentLocked() error {
-	if !isQwenProfileModel(inst.ModelID) {
+	if !isManagedNativeModel(inst.ModelID) {
 		return nil
 	}
 	selected, err := inst.workerExecutionConfigLocked()
@@ -113,7 +127,10 @@ func (inst *Instance) qwenWorkerCurrentLocked() error {
 	if launched.writePoisoned.Load() {
 		return fmt.Errorf("Qwen4 worker command stream requires accounted teardown")
 	}
-	if launched.managed != nil && !launched.managed.current(filepath.Join(inst.projectRoot, "vllm-chat-worker")) {
+	if isNInferModel(inst.ModelID) && launched.managed == nil {
+		return fmt.Errorf("NInfer managed authority required")
+	}
+	if launched.managed != nil && (managedWorkerForUnit(launched.managed.name) != managedWorkerForModel(inst.ModelID) || !launched.managed.current(filepath.Join(inst.projectRoot, managedWorkerForModel(inst.ModelID)))) {
 		return fmt.Errorf("Qwen4 actual managed worker identity no longer current")
 	}
 
@@ -129,12 +146,12 @@ func (inst *Instance) qwenWorkerCurrentLocked() error {
 // validate the actual registration and current selected settings. A warm
 // loaded worker must additionally prove its immutable launch stamp.
 func (inst *Instance) qwenExecutionAdmission() error {
-	if !isQwenProfileModel(inst.ModelID) {
+	if !isManagedNativeModel(inst.ModelID) {
 		return nil
 	}
 	inst.mu.Lock()
 	defer inst.mu.Unlock()
-	if inst.state == "error" && (inst.cmd != nil || inst.vramHeld) {
+	if inst.state == "error" && (inst.cmd != nil || inst.vramHeld || inst.qwenUnstarted != "") {
 		return fmt.Errorf("Qwen4 previous residency requires accounted teardown")
 	}
 	if inst.state == "loaded" || inst.state == "unloaded" {
@@ -150,7 +167,7 @@ func (inst *Instance) qwenExecutionAdmission() error {
 // Used only under manager.mu. Mark once and never re-admit a retired
 // Instance object through a late pointer or reused instance name.
 func revokeQwenRegistration(inst *Instance) {
-	if inst == nil || !isQwenProfileModel(inst.ModelID) {
+	if inst == nil || !isManagedNativeModel(inst.ModelID) {
 		return
 	}
 	inst.mu.Lock()
@@ -176,7 +193,7 @@ func (inst *Instance) qwenLaunchChangedLocked(cfg ModelConfig) bool {
 // The existing operator-selected reload path is required for launch
 // changes with a live process, including the resident-but-unloaded phase.
 func (m *InstanceManager) qwenRequiresReload(modelID string, before, after ModelConfig) bool {
-	if !isQwenProfileModel(modelID) || !qwenLaunchChanged(before, after) {
+	if !isManagedNativeModel(modelID) || !qwenLaunchChanged(before, after) {
 		return false
 	}
 	for _, inst := range m.GetModelInstances(modelID) {

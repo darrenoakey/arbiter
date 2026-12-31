@@ -46,6 +46,7 @@ type Instance struct {
 	residencyLostReason string            // nonempty when requested residency failed
 	workerEpoch         uint64            // guarded by inst.mu; advances before each new spawn attempt
 	qwenRegistration    uint8             // manager-owned monotonic registration; under inst.mu
+	qwenUnstarted       string            // exact durable pending attempt; no successful Start; under inst.mu
 	qwenLaunched        *qwenWorkerLaunch // exact immutable settings and epoch of the actual process
 	activeJobs          int32             // atomic
 	// loadInFlight is a try-lock for the ensureLoaded reserve+Load critical
@@ -263,7 +264,7 @@ func (inst *Instance) ActiveJobs() int {
 func (inst *Instance) PID() int {
 	inst.mu.Lock()
 	defer inst.mu.Unlock()
-	if isQwenProfileModel(inst.ModelID) {
+	if isManagedNativeModel(inst.ModelID) {
 		return inst.qwenMainPIDLocked()
 	}
 	if inst.cmd == nil || inst.cmd.Process == nil {
@@ -293,7 +294,7 @@ func (inst *Instance) PendingJobIDs() []string {
 // arbiter's memory bookkeeping. Returns 0 if not running or on non-Linux.
 func (inst *Instance) RSSAnon() float64 {
 	inst.mu.Lock()
-	if isQwenProfileModel(inst.ModelID) {
+	if isManagedNativeModel(inst.ModelID) {
 		s := inst.qwenMemoryLocked(perProcessVRAMObservation{}, true)
 		inst.mu.Unlock()
 		if s.rssKnown {
@@ -327,9 +328,13 @@ func (inst *Instance) Spawn() error {
 	defer inst.mu.Unlock()
 
 	if inst.state != "stopped" && inst.state != "error" {
-		return inst.qwenWorkerCurrentLocked() // revalidate actual running Qwen generation
+		err := inst.qwenWorkerCurrentLocked()
+		if err != nil && inst.qwenLaunched != nil {
+			return qwenResidencyStillHeldError{err}
+		}
+		return err // revalidate actual running managed generation
 	}
-	if isQwenProfileModel(inst.ModelID) && inst.state == "error" && inst.cmd != nil {
+	if isManagedNativeModel(inst.ModelID) && inst.state == "error" && (inst.cmd != nil || inst.qwenUnstarted != "") {
 		return qwenResidencyStillHeldError{fmt.Errorf("Qwen4 previous worker requires accounted teardown")}
 	}
 	if inst.readerDone != nil {
@@ -350,7 +355,7 @@ func (inst *Instance) Spawn() error {
 		return fmt.Errorf("worker execution policy: %w", err)
 	}
 	var qwenFingerprint [32]byte
-	if isQwenProfileModel(inst.ModelID) {
+	if isManagedNativeModel(inst.ModelID) {
 		qwenFingerprint, err = qwenLaunchFingerprint(workerConfig)
 		if err != nil {
 			return fmt.Errorf("worker execution policy: %w", err)
@@ -392,7 +397,7 @@ func (inst *Instance) Spawn() error {
 	cmd.Env = buildCleanWorkerEnvironment(inst.projectRoot, cmd.Path, inst.memoryGB, workerConfig.AdapterParams)
 
 	var qwenUnit *qwenManagedUnit
-	if isQwenProfileModel(inst.ModelID) {
+	if isManagedNativeModel(inst.ModelID) {
 		cmd, qwenUnit, err = qwenManagedCommand(cmd)
 		if err != nil {
 			inst.state = "error"
@@ -400,42 +405,83 @@ func (inst *Instance) Spawn() error {
 		}
 	}
 
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		inst.state = "error"
-		return fmt.Errorf("stdin pipe: %w", err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		inst.state = "error"
-		return fmt.Errorf("stdout pipe: %w", err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		inst.state = "error"
-		return fmt.Errorf("stderr pipe: %w", err)
-	}
-
 	if qwenUnit != nil {
 		if inst.manager == nil || inst.manager.qwenLedger == nil {
 			inst.state = "error"
 			return fmt.Errorf("Qwen durable generation owner unavailable")
 		}
-		if err := inst.manager.qwenLedger.begin(qwenUnit.name, inst.memoryGB); err != nil {
+		if !inst.vramHeld {
 			inst.state = "error"
-			return qwenResidencyStillHeldError{err}
+			return fmt.Errorf("managed worker spawn requires accounted reservation")
+		}
+		owns, beginErr := inst.manager.qwenLedger.beginAdmission(qwenUnit.name, inst.memoryGB)
+		if owns {
+			inst.qwenUnstarted = qwenUnit.name
+		}
+		if beginErr != nil {
+			inst.state = "error"
+			if owns {
+				return qwenResidencyStillHeldError{beginErr}
+			}
+			return beginErr
+		}
+		if !owns {
+			inst.state = "error"
+			return fmt.Errorf("managed admission has no retained owner")
+		}
+	}
+
+	var stdin io.WriteCloser
+	var stdout, stderr io.ReadCloser
+	var managedPipes *nativeOwnedPipes
+	if qwenUnit != nil {
+		managedPipes, err = newNativeOwnedPipes(cmd)
+		if err != nil {
+			inst.state = "error"
+			if clearErr := inst.manager.qwenLedger.retireUnstarted(qwenUnit.name); clearErr != nil {
+				return qwenResidencyStillHeldError{clearErr}
+			}
+			inst.qwenUnstarted = ""
+			return err
+		}
+		defer managedPipes.closeBeforeStart()
+		stdin, stdout, stderr = managedPipes.stdin, managedPipes.stdout, managedPipes.stderr
+	} else {
+		stdin, err = cmd.StdinPipe()
+		if err != nil {
+			inst.state = "error"
+			return fmt.Errorf("stdin pipe: %w", err)
+		}
+		stdout, err = cmd.StdoutPipe()
+		if err != nil {
+			_ = stdin.Close()
+			inst.state = "error"
+			return fmt.Errorf("stdout pipe: %w", err)
+		}
+		stderr, err = cmd.StderrPipe()
+		if err != nil {
+			_ = stdin.Close()
+			_ = stdout.Close()
+			inst.state = "error"
+			return fmt.Errorf("stderr pipe: %w", err)
 		}
 	}
 
 	if err := cmd.Start(); err != nil {
 		inst.state = "error"
 		if qwenUnit != nil {
-			if clearErr := inst.manager.qwenLedger.retire(qwenUnit.name); clearErr != nil {
+			if clearErr := inst.manager.qwenLedger.retireUnstarted(qwenUnit.name); clearErr != nil {
 				return qwenResidencyStillHeldError{clearErr}
 			}
+			inst.qwenUnstarted = ""
 		}
 		return fmt.Errorf("start subprocess: %w", err)
 	}
+
+	if managedPipes != nil {
+		managedPipes.started()
+	}
+	inst.qwenUnstarted = ""
 
 	// Make worker subprocesses OOM-kill candidates before arbiter-go or auto.
 	// LTX-2 and other heavy workers can use tens of GB of RAM; we want the OOM
@@ -458,7 +504,7 @@ func (inst *Instance) Spawn() error {
 	inst.stdout.Buffer(make([]byte, 256*1024), 96*1024*1024)
 	inst.stderr = stderr
 	inst.readerDone = make(chan struct{})
-	if isQwenProfileModel(inst.ModelID) {
+	if isManagedNativeModel(inst.ModelID) {
 		inst.qwenLaunched = &qwenWorkerLaunch{fingerprint: qwenFingerprint, epoch: inst.workerEpoch, cmd: cmd, readerDone: inst.readerDone, managed: qwenUnit, writeGate: make(chan struct{}, 1)}
 	}
 	inst.state = "unloaded"
@@ -466,6 +512,9 @@ func (inst *Instance) Spawn() error {
 
 	// Read stderr in background (adapter logs)
 	go func() {
+		if managedPipes != nil {
+			defer stderr.Close()
+		}
 		scanner := bufio.NewScanner(outputTapReader{r: stderr, inst: inst})
 		scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
 		for scanner.Scan() {
@@ -475,7 +524,12 @@ func (inst *Instance) Spawn() error {
 	}()
 
 	// Background reader dispatches responses by req_id
-	go inst.readLoop()
+	go func() {
+		if managedPipes != nil {
+			defer stdout.Close()
+		}
+		inst.readLoop()
+	}()
 
 	if qwenUnit != nil {
 		if err := qwenUnit.bind(executable); err != nil {
@@ -603,7 +657,7 @@ func (inst *Instance) markSubprocessExited() {
 	// failed on the phantom 56GB, 30s cooldown, denoise2 reloaded — an 8-minute
 	// load wasted per cycle, forever (the same gemma job aged, won, and lost
 	// five times in a row without ever running).
-	if isQwenProfileModel(inst.ModelID) {
+	if isManagedNativeModel(inst.ModelID) {
 		// EOF/invalid worker output is not proof that the engine descendants
 		// released their memory. Keep the actual launch handle and reservation
 		// until guarded process teardown confirms cleanup.
@@ -643,7 +697,7 @@ func (inst *Instance) sendAndReceive(cmd map[string]any) (*WorkerResponse, error
 func (inst *Instance) sendAndReceiveTimed(cmd map[string]any, timeout time.Duration, onTimeout func()) (*WorkerResponse, error) {
 	data, _ := json.Marshal(cmd)
 	data = append(data, '\n')
-	if isQwenProfileModel(inst.ModelID) && len(data) > maxNativeQwenCommandBytes {
+	if isManagedNativeModel(inst.ModelID) && len(data) > maxNativeQwenCommandBytes {
 		return nil, errNativeQwenOversize
 	}
 
@@ -684,7 +738,7 @@ func (inst *Instance) sendAndReceiveTimed(cmd map[string]any, timeout time.Durat
 		defer timer.Stop()
 	}
 	var writeErr error
-	if isQwenProfileModel(inst.ModelID) {
+	if isManagedNativeModel(inst.ModelID) {
 		writeErr = launch.writeQwenRecord(context.Background(), stdin, data)
 		inst.noteQwenCommandPoison(launch)
 	} else {
@@ -736,14 +790,14 @@ func (inst *Instance) Load(device string) error {
 
 	inst.mu.Lock()
 	var qwenLaunch *qwenWorkerLaunch
-	if isQwenProfileModel(inst.ModelID) {
+	if isManagedNativeModel(inst.ModelID) {
 		if err := inst.qwenWorkerCurrentLocked(); err != nil {
 			inst.mu.Unlock()
-			return err
+			return qwenResidencyStillHeldError{err}
 		}
 		if inst.state != "unloaded" {
 			inst.mu.Unlock()
-			return fmt.Errorf("Qwen4 load requires an unloaded worker")
+			return qwenResidencyStillHeldError{fmt.Errorf("managed load requires an unloaded worker")}
 		}
 		qwenLaunch = inst.qwenLaunched
 		qwenLaunch.enginePossible = true
@@ -831,6 +885,9 @@ func (inst *Instance) InferRaw(jobID, jobType string, params json.RawMessage, ou
 	return inst.inferRawTimed(jobID, jobType, params, outputDir, 0, nil)
 }
 func (inst *Instance) inferRawTimed(jobID, jobType string, params json.RawMessage, outputDir string, timeout time.Duration, onTimeout func()) (*WorkerResponse, error) {
+	if isNInferModel(inst.ModelID) {
+		return nil, errNativeNInferUnavailable
+	}
 	return inst.sendAndReceiveTimed(map[string]any{
 		"cmd":        "infer",
 		"req_id":     jobID,
@@ -843,6 +900,9 @@ func (inst *Instance) inferRawTimed(jobID, jobType string, params json.RawMessag
 
 // GetPort queries the llm-worker for its llama-server port.
 func (inst *Instance) GetPort() (int, error) {
+	if isNInferModel(inst.ModelID) {
+		return 0, errNativeNInferUnavailable
+	}
 	resp, err := inst.sendAndReceive(map[string]any{"cmd": "get_port"})
 	if err != nil {
 		return 0, err
@@ -861,6 +921,9 @@ func (inst *Instance) GetPort() (int, error) {
 
 // Cancel sends SIGUSR1 to the subprocess to set the cancel flag.
 func (inst *Instance) Cancel() error {
+	if isNInferModel(inst.ModelID) {
+		return errNativeNInferUnavailable
+	}
 	inst.mu.Lock()
 	defer inst.mu.Unlock()
 	if inst.cmd != nil && inst.cmd.Process != nil {
@@ -916,7 +979,7 @@ func (inst *Instance) unloadClaimed() (float64, error) {
 	// Fire-and-forget courtesy hint to the worker. Don't wait — Kill() has
 	// its own grace window and will SIGKILL anything that doesn't exit on
 	// its own.
-	if stdin != nil && !isQwenProfileModel(inst.ModelID) {
+	if stdin != nil && !isManagedNativeModel(inst.ModelID) {
 		go func() {
 			data, _ := json.Marshal(map[string]any{"cmd": "unload"})
 			if _, err := stdin.Write(append(data, '\n')); err != nil {
@@ -962,7 +1025,7 @@ func (inst *Instance) killOnServiceShutdown() {
 
 // Caller holds teardownMu. Both instance and pending locks protect the
 // final observation and state transition. No process I/O before admission.
-func (inst *Instance) killGuardedUnderTeardown(reason safetyReason, verify func() bool) bool {
+func (inst *Instance) killGuardedUnderTeardown(reason safetyReason, verify func() bool) (result bool) {
 	allowLocked := reason == safetyServiceShutdown || (reason.String() != "" && verify != nil)
 	if reason != 0 && !allowLocked {
 		return false
@@ -982,6 +1045,7 @@ func (inst *Instance) killGuardedUnderTeardown(reason safetyReason, verify func(
 	var rootPid int
 	rootCmd := inst.cmd
 	qwenLaunch := inst.qwenLaunched
+	qwenUnstarted := inst.qwenUnstarted
 	prevReaderDone := inst.readerDone
 	stdin := inst.stdin
 	if rootCmd != nil && rootCmd.Process != nil {
@@ -991,7 +1055,7 @@ func (inst *Instance) killGuardedUnderTeardown(reason safetyReason, verify func(
 	inst.state = "unloading"
 	inst.loadedAt = time.Time{}
 	inst.stdin = nil
-	if !isQwenProfileModel(inst.ModelID) {
+	if !isManagedNativeModel(inst.ModelID) {
 		inst.cmd = nil
 	}
 	inst.outputMu.Unlock()
@@ -1001,6 +1065,25 @@ func (inst *Instance) killGuardedUnderTeardown(reason safetyReason, verify func(
 	// teardown guard still excludes a new worker.
 	cleanupConfirmed := false
 	defer func() {
+		// On the managed path only exact confirmed retirement may remove
+		// the retained launch receipt. Keep state unloading while the
+		// reservation is retired; Spawn is excluded by teardownMu.
+		if cleanupConfirmed && isManagedNativeModel(inst.ModelID) {
+			inst.mu.Lock()
+			if inst.state != "unloading" || inst.qwenLaunched != qwenLaunch || inst.qwenUnstarted != "" {
+				cleanupConfirmed = false
+				result = false
+			} else {
+				if qwenLaunch != nil && qwenLaunch.managed != nil && qwenLaunch.managed.dir != nil {
+					_ = qwenLaunch.managed.dir.Close()
+					qwenLaunch.managed.dir = nil
+				}
+				inst.qwenLaunched = nil
+				inst.cmd = nil
+				inst.readerDone = nil
+			}
+			inst.mu.Unlock()
+		}
 		if cleanupConfirmed && inst.manager != nil {
 			inst.manager.ReleaseMemoryFor(inst)
 		}
@@ -1008,14 +1091,6 @@ func (inst *Instance) killGuardedUnderTeardown(reason safetyReason, verify func(
 		if inst.state == "unloading" {
 			if cleanupConfirmed {
 				inst.cmd = nil
-				if isQwenProfileModel(inst.ModelID) {
-					if inst.qwenLaunched != nil && inst.qwenLaunched.managed != nil && inst.qwenLaunched.managed.dir != nil {
-						_ = inst.qwenLaunched.managed.dir.Close()
-						inst.qwenLaunched.managed.dir = nil
-					}
-					inst.qwenLaunched = nil
-					inst.readerDone = nil
-				}
 				inst.state = "stopped"
 			} else {
 				inst.state = "error"
@@ -1023,7 +1098,8 @@ func (inst *Instance) killGuardedUnderTeardown(reason safetyReason, verify func(
 		}
 		inst.mu.Unlock()
 	}()
-	if isQwenProfileModel(inst.ModelID) {
+
+	if isManagedNativeModel(inst.ModelID) {
 		// Qwen's precise process ownership is not established by the
 		// legacy global pattern reap or a post-root PPID scan. Do not
 		// invoke either on this path. Close the actual owned worker's
@@ -1031,6 +1107,22 @@ func (inst *Instance) killGuardedUnderTeardown(reason safetyReason, verify func(
 		// signal only the retained root process handle.
 		if stdin != nil {
 			_ = stdin.Close()
+		}
+		if qwenUnstarted != "" {
+			// No successful Start was called for this exact instance-local
+			// attempt. Never infer this from missing PID or an old ledger
+			// on restart. Release only after exact durable retirement.
+			if rootCmd != nil || qwenLaunch != nil || prevReaderDone != nil || inst.manager == nil || inst.manager.qwenLedger == nil {
+				return false
+			}
+			if inst.manager.qwenLedger.retireUnstarted(qwenUnstarted) != nil {
+				return false
+			}
+			inst.mu.Lock()
+			inst.qwenUnstarted = ""
+			inst.mu.Unlock()
+			cleanupConfirmed = true
+			return true
 		}
 		if qwenLaunch == nil || rootCmd == nil || qwenLaunch.cmd != rootCmd || rootCmd.Process == nil ||
 			qwenLaunch.readerDone != prevReaderDone {
@@ -1452,7 +1544,7 @@ func (m *InstanceManager) RemoteHostBudget(hostID string) *remoteHostBudget {
 func (m *InstanceManager) Register(inst *Instance) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if isQwenProfileModel(inst.ModelID) {
+	if isManagedNativeModel(inst.ModelID) {
 		inst.mu.Lock()
 		defer inst.mu.Unlock()
 		if inst.qwenRegistration != qwenNeverRegistered || m.instances[inst.InstanceID] != nil {
@@ -1508,7 +1600,7 @@ func (m *InstanceManager) RemoveModelRuntime(modelID string) error {
 	delete(m.byModel, modelID)
 	for _, identifier := range identifiers {
 		revokeQwenRegistration(m.instances[identifier])
-		if inst := m.instances[identifier]; inst != nil && isQwenProfileModel(inst.ModelID) {
+		if inst := m.instances[identifier]; inst != nil && isManagedNativeModel(inst.ModelID) {
 			m.condemned[identifier] = true
 		} else {
 			delete(m.instances, identifier)
@@ -1518,7 +1610,7 @@ func (m *InstanceManager) RemoveModelRuntime(modelID string) error {
 	m.mu.Unlock()
 	for _, instance := range instances {
 		instance.Kill()
-		if isQwenProfileModel(instance.ModelID) && !m.forgetCleanQwenRetirement(instance) {
+		if isManagedNativeModel(instance.ModelID) && !m.forgetCleanQwenRetirement(instance) {
 			return fmt.Errorf("Qwen4 retired instance still accounted: %s", instance.InstanceID)
 		}
 	}
@@ -2187,7 +2279,7 @@ func (m *InstanceManager) vramObservationsLocked(observation perProcessVRAMObser
 	partial = m.qwenRecoveryHeldGB > 0 || !observation.complete
 	for _, inst := range m.instances {
 		inst.mu.Lock()
-		if isQwenProfileModel(inst.ModelID) {
+		if isManagedNativeModel(inst.ModelID) {
 			s := qwenCheckGPUWitnessLocked(inst, inst.qwenMemoryLocked(observation, false), witnesses)
 			pressure += qwenBookedFloor(s, inst.vramHeld, inst.memoryGB)
 			if s.vramKnown || s.vramGB > 0 {
@@ -2241,7 +2333,7 @@ func (m *InstanceManager) snapshotInstanceMemory(observation perProcessVRAMObser
 			continue
 		}
 		inst.mu.Lock()
-		if isQwenProfileModel(inst.ModelID) {
+		if isManagedNativeModel(inst.ModelID) {
 			s := qwenCheckGPUWitnessLocked(inst, inst.qwenMemoryLocked(observation, true), witnesses)
 			managed = append(managed, instanceMemSnapshot{InstanceID: inst.InstanceID, ModelID: inst.ModelID,
 				PID: s.pid, TreeVRAMGB: s.vramGB, TreeRSSGB: s.rssGB, ConfiguredGB: inst.memoryGB,
@@ -2283,7 +2375,7 @@ func (m *InstanceManager) snapshotInstanceMemory(observation perProcessVRAMObser
 // memory watchdog after it patches local/config.json so subsequent dispatch
 // decisions use the new value without an arbiter restart.
 func (m *InstanceManager) UpdateModelMemoryGB(modelID string, newGB float64) {
-	if isQwenProfileModel(modelID) {
+	if isManagedNativeModel(modelID) {
 		return
 	}
 	m.mu.Lock()
@@ -2396,7 +2488,7 @@ func (m *InstanceManager) ReserveMemoryFor(inst *Instance, gb float64) bool {
 	defer m.mu.Unlock()
 	inst.mu.Lock()
 	defer inst.mu.Unlock()
-	if isQwenProfileModel(inst.ModelID) && (m.instances[inst.InstanceID] != inst || inst.qwenRegistration != qwenRegistered || gb != inst.memoryGB) {
+	if isManagedNativeModel(inst.ModelID) && (m.instances[inst.InstanceID] != inst || inst.qwenRegistration != qwenRegistered || gb != inst.memoryGB) {
 		return false
 	}
 	if inst.vramHeld {
@@ -2419,6 +2511,26 @@ func (m *InstanceManager) ReleaseMemory(gb float64) {
 	slog.Info("VRAM released", "gb", gb, "used_gb_now", m.usedGB)
 }
 
+// A physical managed unit receipt is never retired by a nil command or
+// stopped label. The original Qwen root-only lifecycle has a separate
+// never-loaded clean stopped state (no managed unit and no possible
+// engine). Preserve its existing accounting contract; a live or ambiguous
+// legacy root is not clean. NInfer has no root-only admission path.
+// Caller holds inst.mu.
+func (inst *Instance) nativeLaunchBlocksReleaseLocked() bool {
+	if inst.qwenUnstarted != "" {
+		return true
+	}
+	launch := inst.qwenLaunched
+	if !isManagedNativeModel(inst.ModelID) || launch == nil {
+		return false
+	}
+	if isNInferModel(inst.ModelID) || launch.managed != nil {
+		return true
+	}
+	return inst.qwenRegistration != qwenRetired || launch.enginePossible || inst.cmd != nil || inst.state != "stopped"
+}
+
 // ReleaseMemoryFor releases the VRAM reservation owned by an instance. It is
 // idempotent: only the first call after a matching ReserveMemoryFor frees the
 // memory. Returns the GB freed (0 when no reservation was held).
@@ -2432,7 +2544,7 @@ func (m *InstanceManager) ReleaseMemoryFor(inst *Instance) float64 {
 	defer m.mu.Unlock()
 	inst.mu.Lock()
 	defer inst.mu.Unlock()
-	if !inst.vramHeld {
+	if !inst.vramHeld || inst.nativeLaunchBlocksReleaseLocked() {
 		return 0
 	}
 	gb := inst.memoryGB
@@ -2454,7 +2566,7 @@ func (m *InstanceManager) ReleaseMemoryFor(inst *Instance) float64 {
 // No-op if instance doesn't currently hold VRAM, or if targetGB >= current.
 // Returns the GB freed.
 func (m *InstanceManager) ShrinkReservationFor(inst *Instance, targetGB float64) float64 {
-	if isQwenProfileModel(inst.ModelID) {
+	if isManagedNativeModel(inst.ModelID) {
 		return 0
 	}
 	m.mu.Lock()
@@ -3240,7 +3352,7 @@ func (m *InstanceManager) Snapshot() map[string]any {
 				ie["condemned"] = true
 			}
 			inst.mu.Lock()
-			if isQwenProfileModel(inst.ModelID) {
+			if isManagedNativeModel(inst.ModelID) {
 				s := qwenCheckGPUWitnessLocked(inst, inst.qwenMemoryLocked(observation, false), []qwenGPUWitnesses{witnesses})
 				if s.pid > 0 {
 					ie["pid"] = s.pid
@@ -3375,7 +3487,7 @@ func (m *InstanceManager) newInstance(modelID, instanceID string, cfg ModelConfi
 func (m *InstanceManager) ApplyModelConfig(modelID string, cfg ModelConfig) {
 	for _, inst := range m.GetModelInstances(modelID) {
 		inst.mu.Lock()
-		if isQwenProfileModel(modelID) && (inst.cmd != nil || inst.vramHeld) && inst.qwenLaunchChangedLocked(cfg) {
+		if isManagedNativeModel(modelID) && (inst.cmd != nil || inst.vramHeld) && inst.qwenLaunchChangedLocked(cfg) {
 			// Keep the actual launch inputs on the live old instance.
 			// Explicit ReloadModel creates the replacement; never
 			// relabel an existing process with newly edited settings.
@@ -3400,7 +3512,7 @@ func (m *InstanceManager) forgetCleanQwenRetirement(inst *Instance) bool {
 	inst.mu.Lock()
 	defer inst.mu.Unlock()
 	if m.instances[inst.InstanceID] != inst || inst.qwenRegistration != qwenRetired ||
-		inst.vramHeld || inst.cmd != nil || inst.state != "stopped" {
+		inst.vramHeld || inst.cmd != nil || inst.state != "stopped" || inst.nativeLaunchBlocksReleaseLocked() {
 		return false
 	}
 	delete(m.instances, inst.InstanceID)
@@ -3433,7 +3545,7 @@ func (m *InstanceManager) retireInstanceLocked(modelID, instanceID string, resul
 	state := inst.State()
 	active := inst.ActiveJobs()
 
-	if isQwenProfileModel(inst.ModelID) && (state == "stopped" || state == "unloaded" || state == "error" || (state == "loaded" && active == 0)) {
+	if isManagedNativeModel(inst.ModelID) && (state == "stopped" || state == "unloaded" || state == "error" || (state == "loaded" && active == 0)) {
 		m.condemned[instanceID] = true
 		result["condemned"] = result["condemned"].(int) + 1
 		return func() {
@@ -3622,7 +3734,7 @@ func (m *InstanceManager) HardKillModel(modelID string, recreate bool, cfg *Mode
 	m.mu.Lock()
 	currentIDs := make([]string, len(m.byModel[modelID]))
 	copy(currentIDs, m.byModel[modelID])
-	if isQwenProfileModel(modelID) {
+	if isManagedNativeModel(modelID) {
 		for id, inst := range m.instances {
 			if inst.ModelID == modelID && !slices.Contains(currentIDs, id) {
 				currentIDs = append(currentIDs, id)
@@ -3640,7 +3752,7 @@ func (m *InstanceManager) HardKillModel(modelID string, recreate bool, cfg *Mode
 	for _, iid := range currentIDs {
 		m.mu.Lock()
 		inst := m.instances[iid]
-		if inst != nil && isQwenProfileModel(inst.ModelID) {
+		if inst != nil && isManagedNativeModel(inst.ModelID) {
 			m.condemned[iid] = true
 		} else {
 			delete(m.instances, iid)
@@ -3653,7 +3765,7 @@ func (m *InstanceManager) HardKillModel(modelID string, recreate bool, cfg *Mode
 
 		state := inst.State()
 		inst.Kill()
-		if isQwenProfileModel(inst.ModelID) && !m.forgetCleanQwenRetirement(inst) {
+		if isManagedNativeModel(inst.ModelID) && !m.forgetCleanQwenRetirement(inst) {
 			result["retired_residency_held"] = true
 			continue
 		}
@@ -3742,7 +3854,7 @@ func (m *InstanceManager) evictCondemned(inst *Instance) {
 		m.mu.Unlock()
 		return
 	}
-	if !isQwenProfileModel(inst.ModelID) {
+	if !isManagedNativeModel(inst.ModelID) {
 		delete(m.condemned, inst.InstanceID)
 	}
 	m.mu.Unlock()
@@ -3756,7 +3868,7 @@ func (m *InstanceManager) evictCondemned(inst *Instance) {
 
 	// Scale-down: remove entirely
 	inst.Kill()
-	if isQwenProfileModel(inst.ModelID) {
+	if isManagedNativeModel(inst.ModelID) {
 		m.forgetCleanQwenRetirement(inst)
 	} else {
 		m.mu.Lock()

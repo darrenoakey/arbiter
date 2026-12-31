@@ -21,6 +21,9 @@ var aliasNameRE = regexp.MustCompile(`^local-[a-z0-9][a-z0-9-]*$`)
 func validateLLMAliases(aliases map[string]string, models map[string]ModelConfig) error {
 	seen := make(map[string]bool)
 	for alias, target := range aliases {
+		if isNInferModel(target) {
+			return fmt.Errorf("NInfer aliases prohibited")
+		}
 		lower := strings.ToLower(alias)
 		if !aliasNameRE.MatchString(alias) {
 			return fmt.Errorf("alias %q does not match %s", alias, aliasNameRE.String())
@@ -71,6 +74,9 @@ func validateLLMAliasFallbacks(fallbacks map[string][]string, aliases map[string
 		}
 		seen := make(map[string]bool, len(chain))
 		for _, target := range chain {
+			if isNInferModel(target) {
+				return fmt.Errorf("NInfer fallback prohibited")
+			}
 			if !strings.HasPrefix(target, "llm:") {
 				return fmt.Errorf("alias %q fallback %q must be a canonical llm:* model id", alias, target)
 			}
@@ -118,6 +124,9 @@ func (a *API) resolveLLMModelID(requested string) (canonicalModelID string, alia
 	}
 	// 3. Alias.
 	if target, exists := aliases[requested]; exists {
+		if isNInferModel(target) {
+			return "", "", false
+		}
 		if _, exists := models[target]; exists {
 			return a.aliasTargetOrFallback(requested, target, models), requested, true
 		}
@@ -137,6 +146,9 @@ func (a *API) aliasTargetOrFallback(alias, target string, models map[string]stru
 		return target
 	}
 	for _, candidate := range a.aliasFallbackSnapshot(alias) {
+		if isNInferModel(candidate) {
+			continue
+		}
 		if _, exists := models[candidate]; !exists {
 			continue
 		}

@@ -128,8 +128,11 @@ type inFlightJob struct {
 }
 
 type streamHandoff struct {
-	instCh chan *Instance
-	doneCh chan error
+	instCh   chan *Instance
+	doneCh   chan error
+	ctx      context.Context
+	cancel   context.CancelFunc
+	terminal chan nativeStreamTerminal
 }
 
 const maxLoadAttempts = 3
@@ -358,9 +361,12 @@ func (s *Scheduler) markInFlight(jobID string, inst *Instance, pressure float64,
 // without double-releasing. The caller performs the matching activeJobs
 // decrement (ReleaseAndCheck) only when ok is true.
 func (s *Scheduler) releaseInFlight(jobID string) (*Instance, bool) {
+	return s.releaseInFlightOwned(jobID, false)
+}
+func (s *Scheduler) releaseInFlightOwned(jobID string, reconcile bool) (*Instance, bool) {
 	s.inFlightMu.Lock()
 	entry, exists := s.inFlight[jobID]
-	if !exists {
+	if !exists || (reconcile && entry.inst != nil && isNInferModel(entry.inst.ModelID)) {
 		s.inFlightMu.Unlock()
 		return nil, false
 	}
@@ -414,6 +420,9 @@ func (s *Scheduler) releaseDispatchSlot(job *Job, inst *Instance) {
 // false when the job should fail terminal: it's not remote/not INFRA, the
 // instance has no eligible failover target left, or the attempt cap is hit.
 func (s *Scheduler) tryFailover(job *Job, inst *Instance, cause error) bool {
+	if isNInferModel(job.ModelID) {
+		return false
+	}
 	// Fix 3: a failure of a relaxed-placement dispatch routes to the separate
 	// bounded relaxed budget — never failoverAttempts — so the backstop can
 	// never convert a waiting job into a terminal failure.
@@ -553,9 +562,11 @@ func (s *Scheduler) inFlightIDs() []string {
 // waits for dispatch. The returned handoff carries the instance from the
 // scheduler to the handler (instCh) and the completion signal back (doneCh).
 func (s *Scheduler) RegisterStreamHandoff(jobID string) *streamHandoff {
-	h := &streamHandoff{
-		instCh: make(chan *Instance, 1),
-		doneCh: make(chan error, 1),
+	ctx, cancel := context.WithCancel(context.Background())
+	h := &streamHandoff{ctx: ctx, cancel: cancel,
+		instCh:   make(chan *Instance, 1),
+		doneCh:   make(chan error, 1),
+		terminal: make(chan nativeStreamTerminal, 1),
 	}
 	s.streamMu.Lock()
 	s.streamHandoffs[jobID] = h
@@ -566,6 +577,9 @@ func (s *Scheduler) RegisterStreamHandoff(jobID string) *streamHandoff {
 // UnregisterStreamHandoff removes a handoff entry. Idempotent.
 func (s *Scheduler) UnregisterStreamHandoff(jobID string) {
 	s.streamMu.Lock()
+	if h := s.streamHandoffs[jobID]; h != nil && h.cancel != nil {
+		h.cancel()
+	}
 	delete(s.streamHandoffs, jobID)
 	s.streamMu.Unlock()
 }
@@ -573,6 +587,52 @@ func (s *Scheduler) UnregisterStreamHandoff(jobID string) {
 // waitForStreamHandoff polls briefly for the API handler to register a
 // handoff. Returns nil if the handler never registered (handler abandoned
 // before the scheduler picked the job, or crashed).
+func (s *Scheduler) cancelNativeStream(jobID string) bool {
+	s.streamMu.Lock()
+	defer s.streamMu.Unlock()
+	h := s.streamHandoffs[jobID]
+	if h == nil || h.cancel == nil {
+		return false
+	}
+	h.cancel()
+	return true
+}
+
+// Exact pre-handoff terminal publication. Do not cancel the context here:
+// the HTTP waiter must observe the typed status, not race an empty 200.
+type nativeStreamTerminal struct {
+	status  int
+	message string
+}
+
+func (s *Scheduler) nativeHandoffCurrent(jobID string, h *streamHandoff) bool {
+	s.streamMu.Lock()
+	defer s.streamMu.Unlock()
+	return h != nil && s.streamHandoffs[jobID] == h && h.ctx != nil && h.ctx.Err() == nil
+}
+func (s *Scheduler) finishNativeWaiter(jobID string, h *streamHandoff, t nativeStreamTerminal) {
+	s.streamMu.Lock()
+	defer s.streamMu.Unlock()
+	if h == nil || s.streamHandoffs[jobID] != h || h.terminal == nil {
+		return
+	}
+	select {
+	case h.terminal <- t:
+	default:
+	}
+	delete(s.streamHandoffs, jobID)
+}
+func (s *Scheduler) unregisterNativeWaiter(jobID string, h *streamHandoff) {
+	s.streamMu.Lock()
+	defer s.streamMu.Unlock()
+	if s.streamHandoffs[jobID] == h {
+		delete(s.streamHandoffs, jobID)
+	}
+	if h != nil && h.cancel != nil {
+		h.cancel()
+	}
+}
+
 func (s *Scheduler) waitForStreamHandoff(jobID string, timeout time.Duration) *streamHandoff {
 	deadline := time.Now().Add(timeout)
 	for {
@@ -1304,7 +1364,7 @@ func (s *Scheduler) ensureLoaded(inst *Instance) error {
 			"needed_gb", needed, "free_gb", freeGB, "state", state)
 
 		if state == "error" {
-			if isQwenProfileModel(inst.ModelID) {
+			if isManagedNativeModel(inst.ModelID) {
 				if err := inst.qwenExecutionAdmission(); err != nil {
 					return err
 				}
@@ -1450,6 +1510,8 @@ func (s *Scheduler) ensureLoaded(inst *Instance) error {
 // activeJobs and currentPressure are already incremented by the caller.
 // This function owns both reservations and releases them when done.
 func (s *Scheduler) dispatchJobToInstance(job *Job, inst *Instance, pressure float64) {
+	var nativeWaiter *streamHandoff
+	var enteredStream bool
 	defer func() {
 		// Catch any unexpected panic so a single bad job can never crash the server.
 		if r := recover(); r != nil {
@@ -1457,6 +1519,14 @@ func (s *Scheduler) dispatchJobToInstance(job *Job, inst *Instance, pressure flo
 			s.logger.Log("job.panic", map[string]any{"job_id": job.ID, "model_id": job.ModelID, "panic": fmt.Sprintf("%v", r)})
 			if err := s.store.UpdateState(job.ID, "failed", WithError(fmt.Sprintf("internal panic: %v", r))); err != nil {
 				slog.Error("mark panicked job failed", "job", job.ID, "error", err)
+			}
+			if isNInferModel(job.ModelID) && !enteredStream {
+				if nativeWaiter == nil {
+					s.streamMu.Lock()
+					nativeWaiter = s.streamHandoffs[job.ID]
+					s.streamMu.Unlock()
+				}
+				s.finishNativeWaiter(job.ID, nativeWaiter, nativeStreamTerminal{503, "NInfer dispatch failed"})
 			}
 		}
 		// Idempotent with the early release after InferRaw returns.
@@ -1466,13 +1536,34 @@ func (s *Scheduler) dispatchJobToInstance(job *Job, inst *Instance, pressure flo
 	slog.Info("dispatching job", "job_id", job.ID, "model", job.ModelID, "instance", inst.InstanceID)
 	s.logger.Log("job.scheduled", map[string]any{"job_id": job.ID, "model_id": job.ModelID, "instance_id": inst.InstanceID})
 
+	if isNInferModel(job.ModelID) {
+		nativeWaiter = s.waitForStreamHandoff(job.ID, 5*time.Second)
+		if !s.nativeHandoffCurrent(job.ID, nativeWaiter) {
+			s.updateJobState(job.ID, "cancelled", WithFinishedAt(nowTS()))
+			return
+		}
+		if job.JobType != "chat-completion-stream" || inst.isRemote() || inst.ModelID != job.ModelID {
+			s.updateJobState(job.ID, "failed", WithError("NInfer requires exact native local stream"), WithFinishedAt(nowTS()))
+			s.finishNativeWaiter(job.ID, nativeWaiter, nativeStreamTerminal{503, "NInfer requires exact native local stream"})
+			return
+		}
+	}
+
 	// Ensure loaded
 	if err := s.ensureLoaded(inst); err != nil {
+		if isNInferModel(job.ModelID) && !s.nativeHandoffCurrent(job.ID, nativeWaiter) {
+			s.updateJobState(job.ID, "cancelled", WithFinishedAt(nowTS()))
+			return
+		}
 		if _, ok := err.(insufficientMemoryError); ok {
 			slog.Warn("can't load instance yet, leaving job queued until memory is available",
 				"instance", inst.InstanceID, "job", job.ID, "error", err)
 			if updateErr := s.store.UpdateState(job.ID, "queued", WithClearStartedAt()); updateErr != nil {
 				slog.Error("requeue job after memory shortage", "job", job.ID, "error", updateErr)
+				if isNInferModel(job.ModelID) {
+					s.finishNativeWaiter(job.ID, nativeWaiter, nativeStreamTerminal{503, "NInfer queue unavailable"})
+					return
+				}
 			}
 			s.cooldownMu.Lock()
 			s.cooldownUntil[job.ModelID] = time.Now().Add(30 * time.Second)
@@ -1483,6 +1574,11 @@ func (s *Scheduler) dispatchJobToInstance(job *Job, inst *Instance, pressure flo
 		// A remote warm that hit CONFIRMED absence (host gone before it could
 		// even load) is transparent failover, not a job failure: exclude the
 		// host and requeue so the next placement picks it up.
+		if isNInferModel(job.ModelID) {
+			s.updateJobState(job.ID, "failed", WithError("NInfer managed load failed"), WithFinishedAt(nowTS()))
+			s.finishNativeWaiter(job.ID, nativeWaiter, nativeStreamTerminal{503, "NInfer managed load failed"})
+			return
+		}
 		if s.tryFailover(job, inst, err) {
 			return
 		}
@@ -1532,10 +1628,17 @@ func (s *Scheduler) dispatchJobToInstance(job *Job, inst *Instance, pressure flo
 	s.loadAttemptsMu.Unlock()
 	s.RecordLoadSuccess(job.ModelID)
 
+	if isNInferModel(job.ModelID) && !s.nativeHandoffCurrent(job.ID, nativeWaiter) {
+		s.updateJobState(job.ID, "cancelled", WithFinishedAt(nowTS()))
+		return
+	}
 	// Mark running
 	now := nowTS()
 	if err := s.store.UpdateState(job.ID, "running", WithStartedAt(now)); err != nil {
 		slog.Error("mark dispatched job running", "job", job.ID, "error", err)
+		if isNInferModel(job.ModelID) {
+			s.finishNativeWaiter(job.ID, nativeWaiter, nativeStreamTerminal{503, "NInfer dispatch failed"})
+		}
 		return
 	}
 	s.logger.Log("job.started", map[string]any{
@@ -1548,7 +1651,12 @@ func (s *Scheduler) dispatchJobToInstance(job *Job, inst *Instance, pressure flo
 	// handler did the SSE proxying; the scheduler just holds the slot until
 	// the handler signals done. Same activeJobs accounting as any other job.
 	if job.JobType == "chat-completion-stream" {
-		s.dispatchStreamHandoff(job, inst)
+		if isNInferModel(job.ModelID) {
+			enteredStream = true
+			s.dispatchStreamHandoffOwned(job, inst, nativeWaiter)
+		} else {
+			s.dispatchStreamHandoff(job, inst)
+		}
 		return
 	}
 
@@ -1733,12 +1841,23 @@ func (s *Scheduler) dispatchJobToInstance(job *Job, inst *Instance, pressure flo
 // reports the SSE stream is finished. The slot is held for the entire
 // duration via the same activeJobs reservation as any other job.
 func (s *Scheduler) dispatchStreamHandoff(job *Job, inst *Instance) {
+	s.dispatchStreamHandoffOwned(job, inst, nil)
+}
+func (s *Scheduler) dispatchStreamHandoffOwned(job *Job, inst *Instance, nativeWaiter *streamHandoff) {
 	const handoffWait = 5 * time.Second
 	const streamMax = 30 * time.Minute
 
-	h := s.waitForStreamHandoff(job.ID, handoffWait)
+	h := nativeWaiter
+	if isNInferModel(job.ModelID) {
+		if !s.nativeHandoffCurrent(job.ID, h) {
+			s.updateJobState(job.ID, "cancelled", WithFinishedAt(nowTS()))
+			return
+		}
+	} else {
+		h = s.waitForStreamHandoff(job.ID, handoffWait)
+	}
 	if h == nil {
-		if requiresNativeQwenStream(job.ModelID) {
+		if requiresNativeDirectStream(job.ModelID) {
 			if current, err := s.store.GetJob(job.ID); err == nil && current != nil &&
 				(current.State == "cancelled" || current.State == "failed" || current.State == "completed") {
 				return
@@ -1752,7 +1871,11 @@ func (s *Scheduler) dispatchStreamHandoff(job *Job, inst *Instance) {
 		slog.Warn("stream handoff timeout — handler abandoned", "job", job.ID)
 		return
 	}
-	defer s.UnregisterStreamHandoff(job.ID)
+	if isNInferModel(job.ModelID) {
+		defer s.unregisterNativeWaiter(job.ID, h)
+	} else {
+		defer s.UnregisterStreamHandoff(job.ID)
+	}
 
 	// Hand the instance to the API handler.
 	h.instCh <- inst
@@ -1763,7 +1886,7 @@ func (s *Scheduler) dispatchStreamHandoff(job *Job, inst *Instance) {
 	case err := <-h.doneCh:
 		elapsed := time.Since(start).Seconds()
 		if err != nil {
-			if requiresNativeQwenStream(job.ModelID) {
+			if requiresNativeDirectStream(job.ModelID) {
 				if errors.Is(err, errNativeQwenAbandoned) || errors.Is(err, context.Canceled) {
 					s.updateJobState(job.ID, "cancelled", WithFinishedAt(nowTS()))
 					return
@@ -1778,7 +1901,7 @@ func (s *Scheduler) dispatchStreamHandoff(job *Job, inst *Instance) {
 			// bytes yet (buffer-on-remote/replay-from-spark), so requeuing to the
 			// next box is invisible to the client. tryFailover requeues with
 			// excluded_hosts; the new dispatch creates a fresh stream handoff.
-			if !requiresNativeQwenStream(job.ModelID) && s.tryFailover(job, inst, err) {
+			if !requiresNativeDirectStream(job.ModelID) && s.tryFailover(job, inst, err) {
 				return
 			}
 			errMsg := fmt.Sprintf("stream error: %s", err)
@@ -1802,6 +1925,18 @@ func (s *Scheduler) dispatchStreamHandoff(job *Job, inst *Instance) {
 		}
 		s.clearFailoverAttempts(job.ID)
 	case <-time.After(streamMax):
+		if isNInferModel(job.ModelID) && h.cancel != nil {
+			h.cancel()
+			s.updateJobState(job.ID, "failed", WithError("native stream deadline exceeded; slot retained until handler exits"), WithFinishedAt(nowTS()))
+			slog.Warn("native stream quarantined; slot retained pending handler completion", "job", job.ID, "instance", inst.InstanceID)
+			// The HTTP transport has its own 25-minute context deadline.
+			// If kernel I/O or a noncooperative handler still prevents exit,
+			// there is no positive physical proof allowing us to release.
+			// Reconciliation must not equate the terminal DB row with
+			// retirement. Only actual owner return permits dispatcher defer.
+			<-h.doneCh
+			return
+		}
 		errMsg := fmt.Sprintf("stream exceeded %s", streamMax)
 		s.updateJobState(job.ID, "failed", WithError(errMsg), WithFinishedAt(nowTS()))
 		s.logger.Log("job.failed", map[string]any{
@@ -1880,6 +2015,9 @@ func (s *Scheduler) tryPreload() {
 	const reserveBufferGB = 1.0
 
 	for modelID, count := range pending {
+		if isNInferModel(modelID) {
+			continue
+		} // only an actual owned stream handoff may start NInfer
 		if count == 0 {
 			continue
 		}
@@ -2369,9 +2507,9 @@ func (s *Scheduler) reconcileInFlight() int {
 		}
 		switch job.State {
 		case "completed", "failed", "cancelled":
-			inst, ok := s.releaseInFlight(jobID)
+			inst, ok := s.releaseInFlightOwned(jobID, true)
 			if !ok {
-				continue // already released by the dispatch defer
+				continue // already released, or exact native owner still retains physical authority
 			}
 			slog.Warn("reconciler: healed stranded in-flight job — reservation leaked",
 				"job", jobID, "model", job.ModelID, "store_state", job.State,

@@ -234,9 +234,10 @@ var trustedPythonAdapters = map[string]string{
 }
 
 var trustedRepositoryWorkers = map[string]string{
-	"llm-worker":       "llamacpp",
-	"vllm-chat-worker": "vllm-chat",
-	"vllm-worker":      "vllm-tts",
+	"llm-worker":         "llamacpp",
+	"vllm-chat-worker":   "vllm-chat",
+	"ninfer-chat-worker": "ninfer-chat",
+	"vllm-worker":        "vllm-tts",
 }
 
 func normalizedPolicyText(value string) string {
@@ -441,6 +442,8 @@ func validateRepositoryWorkerCommand(projectRoot, modelID string, cfg ModelConfi
 
 func repositoryWorkerCompatible(identity, modelID string) bool {
 	switch identity {
+	case "ninfer-chat":
+		return isNInferModel(modelID)
 	case "llamacpp", "vllm-chat":
 		return strings.HasPrefix(modelID, "llm:")
 	case "vllm-tts":

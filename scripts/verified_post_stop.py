@@ -81,7 +81,7 @@ def local_candidate(root=ROOT):
 
 def local_workers(revision,root=ROOT):
     result=[]
-    for name in ("llm-worker","vllm-chat-worker","vllm-worker"):
+    for name in ("llm-worker","vllm-chat-worker","vllm-worker","ninfer-chat-worker"):
         artifact=root/(name+"-linux-arm64")
         if artifact.is_symlink() or not artifact.is_file():
             raise ValueError("worker must be regular artifact")

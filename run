@@ -157,7 +157,7 @@ case "$CMD" in
             go_build_pid=$!
             go vet ./cmd/arbiter/ &
             go_vet_pid=$!
-            go test ./cmd/arbiter/ -count=1 -p 1 -skip "$go_skip" || go_status=$?
+            go test ./cmd/arbiter/ ./internal/ninferprofile/ ./internal/ninferpeer/ ./cmd/ninfer-chat-worker/ -count=1 -p 1 -skip "$go_skip" || go_status=$?
             wait "$go_build_pid" || go_status=$?
             wait "$go_vet_pid" || go_status=$?
             leg_done go

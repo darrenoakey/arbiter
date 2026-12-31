@@ -304,11 +304,14 @@ CROSS_LOG="$(mktemp -t arbiter-cross-compile)"
     # .../vllm-worker: no such file or directory` (found by praxis 196).
     build_binary vllm-worker-linux-arm64 ./cmd/vllm-worker/ &
     t=$!
+    build_binary ninfer-chat-worker-linux-arm64 ./cmd/ninfer-chat-worker/ &
+    n=$!
     rc=0
     wait "$a" || rc=$?
     wait "$l" || rc=$?
     wait "$v" || rc=$?
     wait "$t" || rc=$?
+    wait "$n" || rc=$?
     exit "$rc"
 ) >"$CROSS_LOG" 2>&1 &
 CROSS_PID=$!
@@ -358,6 +361,7 @@ echo "    $(md5 -q arbiter-linux-arm64 2>/dev/null || md5sum arbiter-linux-arm64
 echo "    $(md5 -q llm-worker-linux-arm64 2>/dev/null || md5sum llm-worker-linux-arm64 | awk '{print $1}') llm-worker"
 echo "    $(md5 -q vllm-chat-worker-linux-arm64 2>/dev/null || md5sum vllm-chat-worker-linux-arm64 | awk '{print $1}') vllm-chat-worker"
 echo "    $(md5 -q vllm-worker-linux-arm64 2>/dev/null || md5sum vllm-worker-linux-arm64 | awk '{print $1}') vllm-worker"
+echo "    $(md5 -q ninfer-chat-worker-linux-arm64 2>/dev/null || md5sum ninfer-chat-worker-linux-arm64 | awk '{print $1}') ninfer-chat-worker"
 
 # Stage the binary uploads BEFORE the drain rejoin so the scp rides inside
 # the drain window instead of serializing after the bounce (measured
@@ -371,6 +375,7 @@ scp -q arbiter-linux-arm64 "$SPARK:$REMOTE/arbiter-go.new"
 scp -q llm-worker-linux-arm64 "$SPARK:$REMOTE/llm-worker.new"
 scp -q vllm-chat-worker-linux-arm64 "$SPARK:$REMOTE/vllm-chat-worker.new"
 scp -q vllm-worker-linux-arm64 "$SPARK:$REMOTE/vllm-worker.new"
+scp -q ninfer-chat-worker-linux-arm64 "$SPARK:$REMOTE/ninfer-chat-worker.new"
 
 ) >"$PREP_LOG" 2>&1 &
 PREP_PID=$!
@@ -597,14 +602,11 @@ stage "Activating remaining staged worker binaries..."
 if [ -n "$ROLLBACK_RECEIPT" ]; then
     python3 scripts/verified_post_stop.py --install-workers "$ROLLBACK_RECEIPT"
 else
-    ssh "$SPARK" "set -e
-chmod +x $REMOTE/llm-worker.new $REMOTE/vllm-chat-worker.new $REMOTE/vllm-worker.new
-mv -f $REMOTE/llm-worker.new $REMOTE/llm-worker
-mv -f $REMOTE/vllm-chat-worker.new $REMOTE/vllm-chat-worker
-mv -f $REMOTE/vllm-worker.new $REMOTE/vllm-worker"
+    echo "ERROR: worker activation requires exact verified rollback receipt" >&2
+    exit 1
 fi
 
-# All four binaries were verified before config or Python mutation. Later
+# All five binaries were verified before config or Python mutation. Later
 # failure remains failed with the prior receipt retained, not auto-restarted.
 trap - EXIT INT TERM HUP
 

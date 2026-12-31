@@ -53,7 +53,7 @@ func (inst *Instance) qwenMemoryLocked(observation perProcessVRAMObservation, wi
 // A bound engine cgroup can remain meaningful after MainPID disappears.
 func (inst *Instance) qwenMainPIDLocked() int {
 	launch := inst.qwenLaunched
-	if launch == nil || launch.managed == nil || !launch.managed.current(inst.projectRoot+"/vllm-chat-worker") {
+	if launch == nil || launch.managed == nil || !launch.managed.current(inst.projectRoot+"/"+managedWorkerForModel(inst.ModelID)) {
 		return 0
 	}
 	return launch.managed.receipt.mainPID
@@ -94,7 +94,7 @@ func (m *InstanceManager) captureQwenGPUWitnesses() qwenGPUWitnesses {
 	defer m.mu.RUnlock()
 	out := qwenGPUWitnesses{}
 	for _, inst := range m.instances {
-		if !isQwenProfileModel(inst.ModelID) {
+		if !isManagedNativeModel(inst.ModelID) {
 			continue
 		}
 		inst.mu.Lock()

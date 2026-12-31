@@ -901,6 +901,9 @@ func (a *API) cancelJob(w http.ResponseWriter, r *http.Request) {
 	// Try to cancel in store (queued/scheduled)
 	cancelled, _ := a.store.CancelJob(jobID)
 	if cancelled {
+		if isNInferModel(job.ModelID) {
+			a.scheduler.cancelNativeStream(jobID)
+		}
 		if job.State != "following" {
 			a.store.ResolveFollowers(job.ID, "cancelled", nil, "original cancelled by operator", a.outputDir)
 		}
@@ -908,6 +911,14 @@ func (a *API) cancelJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if isNInferModel(job.ModelID) {
+		if !a.scheduler.cancelNativeStream(jobID) {
+			writeError(w, 409, "native stream no longer owned")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"job_id": jobID, "status": "cancelling"})
+		return
+	}
 	// If running, find the instance and send cancel signal
 	for _, inst := range a.mgr.GetModelInstances(job.ModelID) {
 		if err := inst.Cancel(); err != nil {
@@ -1463,7 +1474,7 @@ func verifyModelRuntime(rootConfig *Config, manager *InstanceManager, modelID st
 		valid := instance.MaxConcurrent == config.MaxConcurrent &&
 			maps.Equal(instance.adapterParams, config.AdapterParams) &&
 			slices.Equal(instance.workerCmd, config.WorkerCmd)
-		if valid && isQwenProfileModel(modelID) {
+		if valid && isManagedNativeModel(modelID) {
 			valid = instance.memoryGB == config.MemoryGB && instance.qwenRegistration == qwenRegistered
 			if valid && instance.cmd != nil {
 				valid = instance.qwenWorkerCurrentLocked() == nil
@@ -2302,8 +2313,22 @@ func (a *API) chatCompletion(w http.ResponseWriter, r *http.Request) {
 	// Pop non-standard top-level who/why provenance BEFORE canonicalization:
 	// cache/dedup keys stay provenance-independent and workers never see the
 	// extra fields. The source is recorded on the created job instead.
-	nativeQwen := req.Stream && requiresNativeQwenStream(modelID)
-	if isQwenProfileModel(modelID) && len(body) > maxNativeQwenRequestBytes {
+	if isNInferModel(modelID) && (!req.Stream || aliasUsed != "") {
+		writeError(w, 400, "NInfer requires exact native streaming request")
+		return
+	}
+	if isNInferModel(modelID) {
+		if _, err := nativeNInferStreamBody(body); err != nil {
+			status := 400
+			if errors.Is(err, errNativeQwenOversize) {
+				status = 413
+			}
+			writeError(w, status, err.Error())
+			return
+		}
+	}
+	nativeQwen := req.Stream && requiresNativeDirectStream(modelID)
+	if isManagedNativeModel(modelID) && len(body) > maxNativeQwenRequestBytes {
 		writeError(w, http.StatusRequestEntityTooLarge, errNativeQwenOversize.Error())
 		return
 	}
@@ -2350,7 +2375,7 @@ func (a *API) chatCompletion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if isQwenProfileModel(modelID) && len(canonicalBody) > maxNativeQwenRequestBytes {
+	if isManagedNativeModel(modelID) && len(canonicalBody) > maxNativeQwenRequestBytes {
 		writeError(w, http.StatusRequestEntityTooLarge, errNativeQwenOversize.Error())
 		return
 	}
@@ -2373,7 +2398,13 @@ func (a *API) chatCompletion(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 503, "native Qwen model unavailable")
 			return
 		}
-		if _, err := nativeQwenStreamBody(canonicalBody, cfg.AdapterParams["VLLM_MODEL"]); err != nil {
+		var checkErr error
+		if isNInferModel(modelID) {
+			_, checkErr = nativeNInferStreamBody(canonicalBody)
+		} else {
+			_, checkErr = nativeQwenStreamBody(canonicalBody, cfg.AdapterParams["VLLM_MODEL"])
+		}
+		if err := checkErr; err != nil {
 			status := http.StatusBadRequest
 			if errors.Is(err, errNativeQwenOversize) {
 				status = http.StatusRequestEntityTooLarge
@@ -2518,7 +2549,7 @@ func (a *API) chatCompletionStream(w http.ResponseWriter, r *http.Request, model
 }
 
 func (a *API) chatCompletionStreamRequested(w http.ResponseWriter, r *http.Request, modelID string, body []byte, requestedModel string, source *JobSource) {
-	if requiresNativeQwenStream(modelID) && len(body) > maxNativeQwenRequestBytes {
+	if requiresNativeDirectStream(modelID) && len(body) > maxNativeQwenRequestBytes {
 		writeError(w, http.StatusRequestEntityTooLarge, errNativeQwenOversize.Error())
 		return
 	}
@@ -2531,6 +2562,10 @@ func (a *API) chatCompletionStreamRequested(w http.ResponseWriter, r *http.Reque
 	handoff := a.scheduler.RegisterStreamHandoff(job.ID)
 	a.scheduler.Wake()
 
+	if isNInferModel(modelID) {
+		a.waitNativeNInferHandoff(w, r, job.ID, handoff, body)
+		return
+	}
 	// Wait for the scheduler to dispatch (i.e. for a slot to open under
 	// MaxConcurrent). Honour client cancellation so we don't hold a slot
 	// for a client that gave up.
@@ -2541,7 +2576,7 @@ func (a *API) chatCompletionStreamRequested(w http.ResponseWriter, r *http.Reque
 		// Client gave up before we got a slot. The scheduler's handoff wait
 		// will time out; mark the job cancelled now so it doesn't sit as
 		// "running" forever once dispatched.
-		if requiresNativeQwenStream(modelID) {
+		if requiresNativeDirectStream(modelID) {
 			// Publish the immutable terminal state before unregistering;
 			// a dispatcher retaining this buffered handoff must also see
 			// the abandonment rather than wait for the stream deadline.
@@ -2558,7 +2593,7 @@ func (a *API) chatCompletionStreamRequested(w http.ResponseWriter, r *http.Reque
 		}
 		return
 	case <-time.After(15 * time.Minute):
-		if requiresNativeQwenStream(modelID) {
+		if requiresNativeDirectStream(modelID) {
 			if err := a.store.UpdateState(job.ID, "failed", WithError("queued >15min waiting for slot"), WithFinishedAt(nowTS())); err != nil {
 				slog.Warn("fail native stream job after queue timeout", "job_id", job.ID, "error", err)
 			}

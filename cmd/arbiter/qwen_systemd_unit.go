@@ -14,22 +14,46 @@ import (
 )
 
 // A unit name is generated once per process generation; never caller-selected.
-func newQwenUnitName() (string, error) {
+const (
+	managedQwenWorker   = "vllm-chat-worker"
+	managedNInferWorker = "ninfer-chat-worker"
+)
+
+// The unit namespace is the durable backend discriminator. Keep the v1
+// ledger schema and Qwen names byte-compatible; never accept an arbitrary
+// executable or reuse a Qwen identity for NInfer.
+func managedWorkerForUnit(name string) string {
+	for _, pair := range [...]struct{ prefix, worker string }{
+		{"arbiter-qwen4-", managedQwenWorker}, {"arbiter-ninfer-", managedNInferWorker},
+	} {
+		if strings.HasPrefix(name, pair.prefix) && strings.HasSuffix(name, ".service") &&
+			validQwenInvocation(strings.TrimSuffix(strings.TrimPrefix(name, pair.prefix), ".service")) {
+			return pair.worker
+		}
+	}
+	return ""
+}
+
+func newManagedUnitName(worker string) (string, error) {
+	var prefix string
+	switch worker {
+	case managedQwenWorker:
+		prefix = "arbiter-qwen4-"
+	case managedNInferWorker:
+		prefix = "arbiter-ninfer-"
+	default:
+		return "", fmt.Errorf("unsupported managed worker")
+	}
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return "", err
 	}
-	return "arbiter-qwen4-" + hex.EncodeToString(nonce[:]) + ".service", nil
+	return prefix + hex.EncodeToString(nonce[:]) + ".service", nil
 }
-func validQwenUnitName(name string) bool {
-	const prefix = "arbiter-qwen4-"
-	const suffix = ".service"
-	if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, suffix) {
-		return false
-	}
-	id := strings.TrimSuffix(strings.TrimPrefix(name, prefix), suffix)
-	return validQwenInvocation(id)
-}
+func newQwenUnitName() (string, error)      { return newManagedUnitName(managedQwenWorker) }
+func validQwenUnitName(name string) bool    { return managedWorkerForUnit(name) == managedQwenWorker }
+func validManagedUnitName(name string) bool { return managedWorkerForUnit(name) != "" }
+
 func validQwenInvocation(id string) bool {
 	if len(id) != 32 || strings.ToLower(id) != id || id == strings.Repeat("0", 32) {
 		return false
@@ -49,9 +73,9 @@ func qwenManagerEnv(uid int) []string {
 // percent expansion/control characters explicitly, and use env -i for the
 // actual fixed worker, not a shell or a generic command runner.
 func qwenSystemdArgs(unit, worker, dir string, env []string) ([]string, error) {
-	if !validQwenUnitName(unit) || !filepath.IsAbs(worker) || !filepath.IsAbs(dir) ||
+	if !validManagedUnitName(unit) || !filepath.IsAbs(worker) || !filepath.IsAbs(dir) ||
 		filepath.Clean(worker) != worker || filepath.Clean(dir) != dir ||
-		worker != filepath.Join(dir, "vllm-chat-worker") {
+		worker != filepath.Join(dir, managedWorkerForUnit(unit)) {
 		return nil, fmt.Errorf("invalid Qwen managed unit/worker")
 	}
 	for _, field := range append([]string{worker, dir}, env...) {
@@ -93,14 +117,14 @@ var qwenUnitProperties = []string{"Id", "InvocationID", "ControlGroup", "MainPID
 func validQwenControlGroup(name string, uid int, group string) bool {
 	uidText := strconv.Itoa(uid)
 	prefix := "/user.slice/user-" + uidText + ".slice/user@" + uidText + ".service/"
-	return validQwenUnitName(name) && strings.HasPrefix(group, prefix) && filepath.Clean(group) == group && filepath.Base(group) == name
+	return validManagedUnitName(name) && strings.HasPrefix(group, prefix) && filepath.Clean(group) == group && filepath.Base(group) == name
 }
 
 func parseQwenUnitReceipt(unit string, uid int, raw string) (qwenUnitReceipt, error) {
 	bad := func() (qwenUnitReceipt, error) {
 		return qwenUnitReceipt{}, fmt.Errorf("Qwen managed unit identity/policy not verified")
 	}
-	if !validQwenUnitName(unit) || len(raw) > 8192 {
+	if !validManagedUnitName(unit) || len(raw) > 8192 {
 		return bad()
 	}
 	expected := map[string]bool{}
@@ -152,7 +176,7 @@ func qwenManagedCommand(worker *exec.Cmd) (*exec.Cmd, *qwenManagedUnit, error) {
 	if err := checkQwenSystemdRuntime(); err != nil {
 		return nil, nil, err
 	}
-	name, err := newQwenUnitName()
+	name, err := newManagedUnitName(filepath.Base(worker.Path))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -218,7 +242,7 @@ func qwenParseEmptyUnitFields(raw string) (map[string]string, bool) {
 }
 
 func qwenEmptyUnitMatches(r qwenUnitReceipt, raw string, deleted, durableEmpty bool) bool {
-	if !validQwenUnitName(r.name) || !validQwenInvocation(r.invocation) {
+	if !validManagedUnitName(r.name) || !validQwenInvocation(r.invocation) {
 		return false
 	}
 	fields, ok := qwenParseEmptyUnitFields(raw)
@@ -245,7 +269,7 @@ func qwenEmptyUnitMatches(r qwenUnitReceipt, raw string, deleted, durableEmpty b
 // transient unit has stopped and been garbage collected. No command
 // error, blank output, missing field or another unit is absence proof.
 func qwenAbsentUnitMatches(name, raw string) bool {
-	if !validQwenUnitName(name) {
+	if !validManagedUnitName(name) {
 		return false
 	}
 	fields, ok := qwenParseEmptyUnitFields(raw)

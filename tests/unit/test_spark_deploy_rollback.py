@@ -99,13 +99,13 @@ def test_preflight_uses_actual_guard_and_existing_approval_before_stop(monkeypat
     calls = []
     monkeypatch.setattr(wrapper, "output", lambda command, **kw: calls.append(tuple(command)) or "")
     monkeypatch.setattr(wrapper, "local_candidate", lambda: (candidate, "d" * 40))
-    monkeypatch.setattr(wrapper, "local_workers", lambda revision: ["e"*64]*3)
+    monkeypatch.setattr(wrapper, "local_workers", lambda revision: ["e"*64]*4)
     monkeypatch.setattr(wrapper, "remote_digest", lambda: old)
     monkeypatch.setattr(wrapper, "prove_installed", lambda sha: calls.append(("prove", sha)))
     monkeypatch.setattr(wrapper, "remote_rollback", lambda action,*args: calls.append((action,*args)) or token)
     assert wrapper.prepare_rollback() == f"{token}:{old}:{candidate}"
     assert calls == [wrapper.STORAGE_PREFLIGHT, wrapper.STARTUP_VERIFY,
-                     ("prepare",old,candidate,*["e"*64]*3),("prove",old),wrapper.STARTUP_VERIFY]
+                     ("prepare",old,candidate,*["e"*64]*4),("prove",old),wrapper.STARTUP_VERIFY]
     assert wrapper.STORAGE_PREFLIGHT[-2:] == ("/home/darren/bin/spark-storage-check.py","full")
     assert wrapper.STARTUP_VERIFY[-1] == "--check-ready"
 
@@ -147,7 +147,7 @@ def test_deploy_approval_fails_before_other_runtime_mutation():
     hook=source.index("scripts/deploy_post_stop.py --execute")
     assert before<stop<moved<hook<source.index('stage "Syncing Python adapters..."')
     assert hook<source.index('stage "Installing model configs..."')
-    assert hook<source.index("mv -f $REMOTE/llm-worker.new $REMOTE/llm-worker")
+    assert hook<source.index("scripts/verified_post_stop.py --install-workers")
     assert "trap rollback_approved_prior EXIT" in source
 
 def test_refuses_changed_stage_before_install(remote):
@@ -299,3 +299,37 @@ def test_deploy_exclusive_uncertain_spawn_failure_retains_receipt(monkeypatch):
     monkeypatch.setattr(wrapper.subprocess,'run',failed)
     with pytest.raises(subprocess.TimeoutExpired):wrapper.exclusive_deploy()
     assert calls==['acquire-deploy']
+
+def test_first_ninfer_install_and_exact_absent_rollback(remote):
+    helper,live,old,candidate=remote
+    n=helper.ROOT/helper.OPTIONAL_PRIOR_WORKER
+    n.unlink()
+    token=helper.prepare(old,candidate,*helper.worker_hashes(staged=True).values())
+    _,_,record=helper.verified_backup(token,old,candidate)
+    assert record["prior_workers"][helper.OPTIONAL_PRIOR_WORKER] is None
+    helper.install(token,old,candidate)
+    helper.install_workers(token,old,candidate)
+    assert n.read_bytes()==b"candidate-worker"
+    helper.restore(token,old,candidate)
+    assert not n.exists()
+    assert live.read_bytes()==b"old-approved"
+    helper.discard(token,old)
+
+def test_first_ninfer_unknown_file_refuses_all_rollback(remote):
+    helper,live,old,candidate=remote
+    n=helper.ROOT/helper.OPTIONAL_PRIOR_WORKER
+    n.unlink()
+    token=helper.prepare(old,candidate,*helper.worker_hashes(staged=True).values())
+    helper.install(token,old,candidate)
+    n.write_bytes(b"unrelated")
+    with pytest.raises(ValueError,match="unexpected installed"):
+        helper.restore(token,old,candidate)
+    assert live.read_bytes()==b"new-candidate"
+    assert n.read_bytes()==b"unrelated"
+
+def test_first_ninfer_broken_symlink_is_not_absent(remote):
+    helper,live,old,candidate=remote
+    n=helper.ROOT/helper.OPTIONAL_PRIOR_WORKER
+    n.unlink();n.symlink_to(helper.ROOT/"missing")
+    with pytest.raises(ValueError,match="trusted owner regular"):
+        helper.prepare(old,candidate,*helper.worker_hashes(staged=True).values())

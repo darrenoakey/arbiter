@@ -32,3 +32,5 @@ benchmark_report.json
 /vllm-chat-worker-linux-arm64
 /vllm-worker
 /vllm-worker-linux-arm64
+/ninfer-chat-worker
+/ninfer-chat-worker-linux-arm64

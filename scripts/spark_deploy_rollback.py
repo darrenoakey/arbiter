@@ -20,7 +20,8 @@ ROOT = Path("/home/darren/src/arbiter")
 LIVE = ROOT / "arbiter-go"
 LOCAL = ROOT  # retention must be on the same filesystem as LIVE
 PORT = "8400"
-WORKER_NAMES=("llm-worker","vllm-chat-worker","vllm-worker")
+WORKER_NAMES=("llm-worker","vllm-chat-worker","vllm-worker","ninfer-chat-worker")
+OPTIONAL_PRIOR_WORKER="ninfer-chat-worker"
 CONFIG_NAMES=("config.json","config.toml")
 AUTO_STATE=Path("/home/darren/local/auto/local/state.json")
 AUTO_RUN="/home/darren/local/auto/run"
@@ -235,13 +236,21 @@ def verify_explicit_stop(record):
         raise ValueError("primary listener remains present")
 
 
-def worker_hashes(names=WORKER_NAMES,staged=False):
-    result={}
-    for name in names:
-        path=ROOT/(name+(".new" if staged else ""))
+def artifact_hash(path, *, absent_allowed=False):
+    # A first installation may positively observe absence of the one new
+    # fixed worker. A broken symlink or any other invalid node is not absent.
+    try:
         owner_regular(path)
-        result[name]=digest(path)
-    return result
+    except FileNotFoundError:
+        if absent_allowed:return None
+        raise
+    return digest(path)
+
+
+def worker_hashes(names=WORKER_NAMES,staged=False):
+    return {name:artifact_hash(ROOT/(name+(".new" if staged else "")),
+                              absent_allowed=(not staged and name==OPTIONAL_PRIOR_WORKER))
+            for name in names}
 
 
 def config_snapshot(directory):
@@ -311,6 +320,7 @@ def prepare(prior, candidate, *worker_candidates):
     try:
         os.link(LIVE, backup, follow_symlinks=False)
         for name,sha in prior_workers.items():
+            if sha is None:continue
             target=directory/name
             os.link(ROOT/name,target,follow_symlinks=False)
             owner_regular(target)
@@ -363,9 +373,14 @@ def verified_backup(token, prior, candidate=None):
     for key,names in (("prior_workers",WORKER_NAMES),("candidate_workers",WORKER_NAMES),("prior_configs",CONFIG_NAMES)):
         values=record[key]
         if not isinstance(values,dict) or set(values)!=set(names):raise ValueError("incomplete retained artifact map")
-        for value in values.values():exact_hex(value,64)
+        for name,value in values.items():
+            if key=="prior_workers" and name==OPTIONAL_PRIOR_WORKER and value is None:continue
+            exact_hex(value,64)
     for name,sha in {**record["prior_workers"],**record["prior_configs"]}.items():
         file=directory/name
+        if sha is None:
+            if artifact_hash(file,absent_allowed=True) is not None:raise ValueError("unexpected retained absent worker")
+            continue
         owner_regular(file)
         if digest(file)!=sha:raise ValueError("retained runtime artifact hash mismatch")
     return directory, backup,record
@@ -375,6 +390,7 @@ def verify_before_stop(token,prior,candidate):
     directory,_,record=verified_backup(token,prior,candidate)
     if verify_live_auto_watcher()!=record["watcher"]:raise ValueError("live Auto watcher changed before stop")
     configs_unchanged(record)
+    if worker_hashes()!=record["prior_workers"] or worker_hashes(staged=True)!=record["candidate_workers"]:raise ValueError("worker identities changed before stop")
     if prove_running(prior)!=(record["prior_pid"],record["prior_birth"]):
         raise ValueError("prior listener changed after drain preflight")
 
@@ -414,7 +430,7 @@ def install_workers(token,prior,candidate):
         verify_explicit_stop(record)
         stage=ROOT/(name+".new")
         live=ROOT/name
-        if digest(stage)!=record["candidate_workers"][name] or digest(live)!=record["prior_workers"][name]:
+        if artifact_hash(stage)!=record["candidate_workers"][name] or artifact_hash(live,absent_allowed=(name==OPTIONAL_PRIOR_WORKER))!=record["prior_workers"][name]:
             raise ValueError("worker identity changed during activation")
         fd=os.open(stage,os.O_RDONLY|os.O_NOFOLLOW)
         try:os.fchmod(fd,0o755)
@@ -446,15 +462,26 @@ def restore(token, prior, candidate):
     # Preflight every live path before ANY swap. Unknown third-party bytes
     # or changed prior configuration prohibit all automatic restoration.
     for name in expected_old:
-        path=ROOT/name;owner_regular(path)
-        if digest(path) not in (expected_old[name],expected_new[name]):
+        path=ROOT/name
+        if artifact_hash(path,absent_allowed=(name==OPTIONAL_PRIOR_WORKER)) not in (expected_old[name],expected_new[name]):
             raise ValueError("refusing restore: unexpected installed binary identity")
     for name,sha in expected_old.items():
         verify_explicit_stop(record)
         live=ROOT/name
-        current=digest(live)
+        current=artifact_hash(live,absent_allowed=(name==OPTIONAL_PRIOR_WORKER))
         if current==sha:continue
         if current!=expected_new[name]:raise ValueError("binary changed during restore")
+        if sha is None:
+            # Only the exact staged NInfer artifact may be uninstalled on
+            # rollback to proven prior absence, and only while explicitly
+            # stopped under the existing cooperative deploy transaction.
+            if name!=OPTIONAL_PRIOR_WORKER:raise ValueError("unexpected absent prior")
+            verify_explicit_stop(record)
+            if artifact_hash(live)!=expected_new[name]:raise ValueError("new worker changed before rollback")
+            live.unlink()
+            sync_dir(ROOT)
+            if artifact_hash(live,absent_allowed=True) is not None:raise ValueError("new worker rollback not absent")
+            continue
         stage=directory/("restore-"+name)
         os.link(directory/name,stage,follow_symlinks=False)
         try:
@@ -477,6 +504,7 @@ def discard(token, prior):
     (directory/"receipt.json").unlink()
     backup.unlink()
     for name in (*WORKER_NAMES,*CONFIG_NAMES):
+        if name==OPTIONAL_PRIOR_WORKER and record["prior_workers"][name] is None:continue
         (directory/name).unlink()
     directory.rmdir()
     sync_dir(LOCAL)
@@ -520,7 +548,7 @@ def main(argv):
         locked=True
     if not locked and action in {"prepare","restore","install","install-workers","discard","start-ready","verify-stopped","verify-before-stop","verify-prior-running"}:
         raise ValueError("exclusive deployment receipt required")
-    if action == "prepare" and len(args) == 5:
+    if action == "prepare" and len(args) == 2+len(WORKER_NAMES):
         print(prepare(*args))
     elif action == "restore" and len(args) == 3:
         restore(*args)
@@ -528,7 +556,7 @@ def main(argv):
         install(*args)
     elif action == "install-workers" and len(args) == 3:
         install_workers(*args)
-    elif action == "verify-deployed" and len(args)==4:
+    elif action == "verify-deployed" and len(args)==1+len(WORKER_NAMES):
         verify_deployed(*args)
     elif action == "verify-stopped" and len(args)==3:
         _,_,record=verified_backup(*args)

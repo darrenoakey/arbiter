@@ -334,7 +334,7 @@ func (g *EmergencyGuardian) forceKill(victim instanceMemSnapshot) bool {
 			(!shouldDropCache(mi, g.memFreeFloorGB) || (!g.lastDrop.IsZero() && !g.lastDropRecovered && time.Since(g.lastDrop) < emergencyDropCooldown))
 	}, func() bool {
 		if victim.managed {
-			return isQwenProfileModel(inst.ModelID) && inst.qwenLaunched != nil && inst.qwenLaunched.managed != nil &&
+			return isManagedNativeModel(inst.ModelID) && inst.qwenLaunched != nil && inst.qwenLaunched.managed != nil &&
 				inst.qwenLaunched.managed.dir != nil && (inst.state == "loaded" || inst.state == "active" || inst.state == "loading" || inst.state == "error")
 		}
 		return inst.cmd != nil && inst.cmd.Process != nil && inst.cmd.Process.Pid == victim.PID &&
@@ -405,11 +405,11 @@ func (m *InstanceManager) snapshotKillableInstances(observation perProcessVRAMOb
 	for _, inst := range m.instances {
 		inst.mu.Lock()
 		state := inst.state
-		if state != "loaded" && state != "active" && state != "loading" && !(isQwenProfileModel(inst.ModelID) && state == "error" && inst.vramHeld) {
+		if state != "loaded" && state != "active" && state != "loading" && !(isManagedNativeModel(inst.ModelID) && state == "error" && inst.vramHeld) {
 			inst.mu.Unlock()
 			continue
 		}
-		if isQwenProfileModel(inst.ModelID) {
+		if isManagedNativeModel(inst.ModelID) {
 			s := qwenCheckGPUWitnessLocked(inst, inst.qwenMemoryLocked(observation, true), witnesses)
 			managed = append(managed, instanceMemSnapshot{InstanceID: inst.InstanceID, ModelID: inst.ModelID,
 				PID: s.pid, TreeVRAMGB: s.vramGB, TreeRSSGB: s.rssGB, ConfiguredGB: inst.memoryGB,
