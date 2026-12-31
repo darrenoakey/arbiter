@@ -60,3 +60,55 @@ func TestIntentionalMoEFixedProfile(t *testing.T) {
 		t.Fatal("extra adapter setting accepted")
 	}
 }
+
+// Regression: actual Instance.Spawn obtains this retained policy input, not
+// a synthetic full profile constructed by the test. No worker is launched.
+func TestIntentionalMoERegisteredExecutionProfile(t *testing.T) {
+	const id = "intentional-moe-experiment"
+	root := t.TempDir()
+	profile := intentionalMoEProfileFixture(root)
+	config := &Config{Models: map[string]ModelConfig{id: profile}, VRAMBudgetGB: 90}
+	manager := NewInstanceManager(config, "python3", root)
+	inst := manager.newInstance(id, id+"#0", profile)
+	selected := func() (ModelConfig, error) {
+		inst.mu.Lock()
+		defer inst.mu.Unlock()
+		return inst.workerExecutionConfigLocked()
+	}
+	if _, err := selected(); err == nil {
+		t.Fatal("unregistered instance accepted")
+	}
+	manager.Register(inst)
+	full, err := selected()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateModelWorkerPolicy(root, id, full, true); err != nil {
+		t.Fatalf("actual execution policy rejected registered full profile: %v", err)
+	}
+	bad := profile
+	bad.MemoryGB = 8
+	config.SetModel(id, bad)
+	if _, err := selected(); err == nil {
+		t.Fatal("mismatched registered memory accepted")
+	}
+	zero := 0
+	disabled := profile
+	disabled.MaxInstances = &zero
+	config.SetModel(id, disabled)
+	if _, err := selected(); err == nil {
+		t.Fatal("disabled profile accepted")
+	}
+	result := manager.ScaleModel(id, 0, disabled)
+	if result["removed"] != 1 {
+		t.Fatalf("unexpected retirement: %v", result)
+	}
+	config.SetModel(id, profile)
+	manager.Register(inst)
+	if _, err := selected(); err == nil {
+		t.Fatal("retired instance re-admitted")
+	}
+	if manager.ReserveMemoryFor(inst, 6) {
+		t.Fatal("retired instance reserved memory")
+	}
+}

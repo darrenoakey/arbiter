@@ -41,6 +41,14 @@ func isNInferModel(modelID string) bool      { return modelID == ninferprofile.M
 func isManagedNativeModel(modelID string) bool {
 	return isQwenProfileModel(modelID) || isNInferModel(modelID)
 }
+
+// Only exact fixed profiles need the complete registered launch config.
+// The experiment remains a regular audited Python worker, not a managed
+// native engine and does not enter the Qwen/NInfer residency ledger.
+func requiresExactRegisteredWorkerProfile(modelID string) bool {
+	return isManagedNativeModel(modelID) || modelID == "intentional-moe-experiment"
+}
+
 func managedWorkerForModel(modelID string) string {
 	if isQwenProfileModel(modelID) {
 		return managedQwenWorker
@@ -73,22 +81,28 @@ func qwenLaunchChanged(before, after ModelConfig) bool {
 }
 
 // workerExecutionConfigLocked preserves historical worker-only
-// revalidation for other models. Qwen4 needs its real registered config.
+// revalidation for other models. Fixed profiles need their real registered config.
 // Caller owns inst.mu; never acquire a manager lock here (manager→instance
 // is the pool's lock order). Registration is a monotonic instance-local
 // authority set/revoked by the manager under both locks.
 func (inst *Instance) workerExecutionConfigLocked() (ModelConfig, error) {
 	retained := ModelConfig{WorkerCmd: cloneStrings(inst.workerCmd), AdapterParams: cloneAdapterParams(inst.adapterParams)}
-	if !isManagedNativeModel(inst.ModelID) {
+	if !requiresExactRegisteredWorkerProfile(inst.ModelID) {
 		return retained, nil
 	}
 	if inst.qwenRegistration != qwenRegistered || inst.manager == nil || inst.manager.config == nil || inst.host != LocalHost {
+		if inst.ModelID == "intentional-moe-experiment" {
+			return ModelConfig{}, fmt.Errorf("fixed MoE experiment requires a registered local Spark instance")
+		}
 		return ModelConfig{}, fmt.Errorf("Qwen4 execution requires a registered local Spark instance")
 	}
 	selected, ok := inst.manager.config.GetModel(inst.ModelID)
 	if !ok || selected.MaxInstances == nil || *selected.MaxInstances != 1 ||
 		selected.MemoryGB != inst.memoryGB || selected.MaxConcurrent != inst.MaxConcurrent ||
 		!slices.Equal(selected.WorkerCmd, retained.WorkerCmd) || !maps.Equal(selected.AdapterParams, retained.AdapterParams) {
+		if inst.ModelID == "intentional-moe-experiment" {
+			return ModelConfig{}, fmt.Errorf("fixed MoE experiment registered config and retained instance do not agree, or model is disabled")
+		}
 		return ModelConfig{}, fmt.Errorf("Qwen4 registered config and retained instance do not agree, or model is disabled")
 	}
 	selected.WorkerCmd = retained.WorkerCmd
@@ -167,7 +181,7 @@ func (inst *Instance) qwenExecutionAdmission() error {
 // Used only under manager.mu. Mark once and never re-admit a retired
 // Instance object through a late pointer or reused instance name.
 func revokeQwenRegistration(inst *Instance) {
-	if inst == nil || !isManagedNativeModel(inst.ModelID) {
+	if inst == nil || !requiresExactRegisteredWorkerProfile(inst.ModelID) {
 		return
 	}
 	inst.mu.Lock()

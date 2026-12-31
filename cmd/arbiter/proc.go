@@ -1544,7 +1544,7 @@ func (m *InstanceManager) RemoteHostBudget(hostID string) *remoteHostBudget {
 func (m *InstanceManager) Register(inst *Instance) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if isManagedNativeModel(inst.ModelID) {
+	if requiresExactRegisteredWorkerProfile(inst.ModelID) {
 		inst.mu.Lock()
 		defer inst.mu.Unlock()
 		if inst.qwenRegistration != qwenNeverRegistered || m.instances[inst.InstanceID] != nil {
@@ -2488,7 +2488,7 @@ func (m *InstanceManager) ReserveMemoryFor(inst *Instance, gb float64) bool {
 	defer m.mu.Unlock()
 	inst.mu.Lock()
 	defer inst.mu.Unlock()
-	if isManagedNativeModel(inst.ModelID) && (m.instances[inst.InstanceID] != inst || inst.qwenRegistration != qwenRegistered || gb != inst.memoryGB) {
+	if requiresExactRegisteredWorkerProfile(inst.ModelID) && (m.instances[inst.InstanceID] != inst || inst.qwenRegistration != qwenRegistered || gb != inst.memoryGB) {
 		return false
 	}
 	if inst.vramHeld {
