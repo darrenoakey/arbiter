@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -88,6 +89,8 @@ type gpuIdleVictim struct {
 	// OutputAge is how long the worker has been silent on stdout/stderr at the
 	// sample time. Negative means the worker has never emitted anything.
 	OutputAge time.Duration
+	witness   workerSafetyWitness
+	pending   map[string]chan json.RawMessage
 }
 
 // GPUIdleKillReport is the payload written to disk and POSTed to the laptop hook.
@@ -154,7 +157,7 @@ func NewGPUIdleWatchdog(cfg *Config, mgr *InstanceManager, store *Store, logger 
 		gpuStatus: GetGPUStatusLine,
 		now:       time.Now,
 	}
-	w.killInstance = w.forceKill
+	// killInstance remains a fixture seam; production uses the witnessed path.
 	w.startInvestigation = w.postInvestigation
 	return w
 }
@@ -374,8 +377,34 @@ func (w *GPUIdleWatchdog) listLocalRunning(at time.Time) []gpuIdleVictim {
 		if len(inst.PendingJobIDs()) == 0 {
 			continue
 		}
+		inst.mu.Lock()
+		witness := inst.workerWitnessLocked()
+		inst.pendingMu.Lock()
+		pending := make(map[string]chan json.RawMessage, len(inst.pending))
+		for id, ch := range inst.pending {
+			if id != "" && id != "_default" {
+				pending[id] = ch
+			}
+		}
+		inst.pendingMu.Unlock()
+		age := outputAge(inst, at)
+		inst.mu.Unlock()
+		if len(pending) == 0 {
+			continue
+		}
 		jobs := collectVictimJobs(inst, byID, byModel)
-		victims = append(victims, gpuIdleVictim{Inst: inst, Jobs: jobs, OutputAge: outputAge(inst, at)})
+		if w.killInstance == nil {
+			// Only exact outstanding requests on this worker, never the
+			// model-level report fallback, authorize failing jobs.
+			exact := make([]*Job, 0, len(pending))
+			for id := range pending {
+				if j := byID[id]; j != nil {
+					exact = append(exact, j)
+				}
+			}
+			jobs = exact
+		}
+		victims = append(victims, gpuIdleVictim{Inst: inst, Jobs: jobs, OutputAge: age, witness: witness, pending: pending})
 	}
 	return victims
 }
@@ -414,17 +443,42 @@ func collectVictimJobs(inst *Instance, byID map[string]*Job, byModel map[string]
 
 func (w *GPUIdleWatchdog) fire(victims []gpuIdleVictim, util int, at time.Time, idleFor time.Duration) {
 	report := w.buildReport(victims, util, at, idleFor)
+	var killed []gpuIdleVictim
+	actualInstances := map[string]bool{}
+	actualJobs := map[string]bool{}
+	for _, v := range victims {
+		if w.killInstance != nil {
+			w.killInstance(v.Inst)
+		} else if !w.forceKillObserved(v) {
+			continue
+		}
+		killed = append(killed, v)
+		actualInstances[v.Inst.InstanceID] = true
+		for _, job := range v.Jobs {
+			actualJobs[job.ID] = true
+			w.failJob(job, idleFor)
+		}
+	}
+	if len(killed) == 0 {
+		w.resetIdle()
+		return
+	}
+	victims = killed
+	report.Instances = slices.DeleteFunc(report.Instances, func(i gpuIdleInstDetail) bool { return !actualInstances[i.InstanceID] })
+	report.Jobs = slices.DeleteFunc(report.Jobs, func(j gpuIdleJobDetail) bool { return !actualJobs[j.JobID] })
+	report.LogRefs = gpuIdleLogRefs(at, report.Jobs)
+	ref := strings.Join(jobIDs(victims), ",")
+	report.Conversation.IdempotencyKey = fmt.Sprintf("gpu-idle-%s-%d", ref, at.Unix())
+	report.Conversation.Origin["ref"] = ref
+	report.Conversation.Title = "GPU idle kill"
+	if len(report.Jobs) > 0 {
+		report.Conversation.Title = fmt.Sprintf("GPU idle kill: %s %s", report.Jobs[0].JobID, report.Jobs[0].ModelID)
+	}
 	bundlePath := w.writeBundle(report, at)
 	report.BundlePath = bundlePath
 	report.LogRefs = append([]string{bundlePath}, report.LogRefs...)
 	report.Prompt = renderGPUIdlePrompt(report)
 
-	for _, v := range victims {
-		w.killInstance(v.Inst)
-		for _, job := range v.Jobs {
-			w.failJob(job, idleFor)
-		}
-	}
 	w.mu.Lock()
 	w.lastKill = at
 	w.idleSince = time.Time{}
@@ -448,13 +502,45 @@ func (w *GPUIdleWatchdog) fire(victims []gpuIdleVictim, util int, at time.Time, 
 	}()
 }
 
-func (w *GPUIdleWatchdog) forceKill(inst *Instance) {
-	if inst == nil {
-		return
+func (w *GPUIdleWatchdog) forceKillObserved(v gpuIdleVictim) bool {
+	inst := v.Inst
+	if inst == nil || v.witness.cmd == nil || len(v.pending) == 0 {
+		return false
 	}
-	slog.Error("gpu idle watchdog: killing instance", "instance", inst.InstanceID, "model", inst.ModelID, "pid", inst.PID(), "active_jobs", inst.ActiveJobs())
-	inst.Kill()
-	w.mgr.ReleaseMemoryFor(inst)
+	// A new fresh low-util observation, same process and all exact pending
+	// channels still present, with no output during the full window.
+	killed := inst.killObserved(v.witness, safetyGPUIdle, func() bool {
+		if w.mgr.Get(inst.InstanceID) != inst {
+			return false
+		}
+		start := w.now()
+		util := w.gpuUtil()
+		return util >= 0 && util <= w.cfg.GPUIdle.lowUtilPct() && w.now().Sub(start) <= w.cfg.GPUIdle.lowInterval()
+	}, func() bool {
+		if inst.state != "loaded" || inst.ActiveJobs() == 0 {
+			return false
+		}
+		age := outputAge(inst, w.now())
+		if age >= 0 && age < w.cfg.GPUIdle.idleFor() {
+			return false
+		}
+		for id, ch := range v.pending {
+			if inst.pending[id] != ch {
+				return false
+			}
+		}
+		// A new request on this worker has not yet been observed for the
+		// required window; don't sweep it into this stale failure decision.
+		for id := range inst.pending {
+			if id != "" && id != "_default" {
+				if _, ok := v.pending[id]; !ok {
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return killed
 }
 
 func (w *GPUIdleWatchdog) failJob(job *Job, idleFor time.Duration) {
@@ -462,8 +548,15 @@ func (w *GPUIdleWatchdog) failJob(job *Job, idleFor time.Duration) {
 		return
 	}
 	errMsg := fmt.Sprintf("killed by gpu-idle-watchdog: GPU utilization stayed at or below %d%% for %.0fs and the worker produced no output for that whole window while this job was running", w.cfg.GPUIdle.lowUtilPct(), idleFor.Seconds())
-	if err := w.store.UpdateState(job.ID, "failed", WithError(errMsg), WithFinishedAt(nowTS())); err != nil {
+	if job.StartedAt == nil {
+		return
+	}
+	applied, err := w.store.FailRunningAttempt(job.ID, *job.StartedAt, errMsg, nowTS())
+	if err != nil {
 		slog.Warn("gpu idle watchdog: fail job", "job_id", job.ID, "error", err)
+		return
+	}
+	if !applied {
 		return
 	}
 	if n := w.store.ResolveFollowers(job.ID, "failed", nil, errMsg, w.outputDir); n > 0 {

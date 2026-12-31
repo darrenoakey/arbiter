@@ -2286,3 +2286,36 @@ Config lives under `gpu_idle` in `local/config.json`. Zero values mean the defau
 - Jobs are persisted in SQLite and survive server restarts. If Arbiter crashes or is restarted, all queued jobs will resume automatically. Jobs that were in the `running` or `scheduled` state at crash time are re-queued.
 - There are no per-client quotas or authentication. Every request is treated equally.
 - The only practical limit is GPU throughput: jobs are processed one at a time per model (except `birefnet` which allows 2 concurrent). Submitting more jobs just makes the queue longer.
+
+### Local GPU model residency lock
+
+The residency lock pins **one already-loaded local worker** for the selected
+model until explicitly unlocked. It neither submits a fake job nor adds a
+VRAM reservation. Other models can still use the remaining accounted
+capacity. If the model is cold, the lock request returns HTTP 409; use the
+existing controlled preload first. The lock cannot select a remote worker.
+
+These three endpoints require a direct loopback socket and reject browser
+Origin headers. Use the host's existing authenticated SSH access and call
+the local Arbiter service, not the fleet's unauthenticated public listener.
+
+- `PUT /v1/admin/models/{model_id}/residency` — lock an existing resident worker.
+- `GET /v1/admin/models/{model_id}/residency` — inspect lock and real residency.
+- `DELETE /v1/admin/models/{model_id}/residency` — explicitly unlock; wakes scheduling.
+
+The result distinguishes `locked` (intent still held) from `resident` (the
+locked worker still holds its existing accounted residency), includes the
+exact instance and lock time, and records `lost_reason` after worker exit,
+hard memory safety, watchdog recovery, or service shutdown. A lost lock
+must be explicitly unlocked before locking another worker.
+Routine keepalive, queue pressure, model swaps and reservations cannot
+unload the locked worker. Routine reload, downscale, model removal and
+admin unload-all reject the active lock; unlock first. Genuine hard host
+memory safety and explicit service shutdown remain effective.
+
+Locks are process-local, not a persistent GPU reservation. A daemon restart
+necessarily destroys physical residency and clears these records; inspect
+service logs for the shutdown/loss reason and explicitly acquire a new lock
+once a worker has loaded. No automatic reload or job cancellation is
+performed by the lock operation. Lock state is also displayed per model in
+`GET /v1/ps`.

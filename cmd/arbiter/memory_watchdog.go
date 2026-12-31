@@ -84,8 +84,9 @@ func (w *MemoryWatchdog) Run(ctx context.Context, interval time.Duration) {
 // everything dies. Keep the conservative reservation; the upward drift
 // watchdog catches under-declaration but the inverse is safer left alone.
 func (w *MemoryWatchdog) tick() {
-	pidVRAM := GetPerProcessVRAM()
-	snaps := w.mgr.snapshotInstanceMemory(pidVRAM)
+	witnesses := w.mgr.captureQwenGPUWitnesses()
+	observation := observePerProcessVRAM()
+	snaps := w.mgr.snapshotInstanceMemory(observation, witnesses)
 	var totalRAM float64
 	for _, s := range snaps {
 		totalRAM += s.TreeRSSGB
@@ -95,6 +96,24 @@ func (w *MemoryWatchdog) tick() {
 }
 
 func (w *MemoryWatchdog) checkDrift(s instanceMemSnapshot) {
+	// Native Qwen has an immutable reviewed reservation and profile.
+	// Unknown samples cannot establish drift, and measured drift is
+	// a diagnostic, never an automatic config/launch fingerprint rewrite.
+	if s.managed {
+		w.driftMu.Lock()
+		defer w.driftMu.Unlock()
+		if s.ConfiguredGB <= 0 || s.TreeVRAMGB <= s.ConfiguredGB*driftRatio {
+			w.consecutive[s.ModelID] = 0
+			return
+		}
+		w.consecutive[s.ModelID]++
+		if w.consecutive[s.ModelID] >= driftConsecutive {
+			w.logger.Log("model.memory_drift", map[string]any{"model_id": s.ModelID, "configured_gb": s.ConfiguredGB, "tree_vram_gb": s.TreeVRAMGB, "writeback_applied": false})
+			w.consecutive[s.ModelID] = 0
+		}
+		return
+	}
+
 	configured := s.ConfiguredGB
 	if configured <= 0 {
 		return // no configured value to drift from

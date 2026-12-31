@@ -231,8 +231,18 @@ func (g *EmergencyGuardian) tick() {
 		return // let the previous kill's reclaim land before shooting again
 	}
 
-	snaps := g.mgr.snapshotKillableInstances(GetPerProcessVRAM())
-	victim, ok := pickEmergencyVictim(snaps)
+	witnesses := g.mgr.captureQwenGPUWitnesses()
+	snaps := g.mgr.snapshotKillableInstances(observePerProcessVRAM(), witnesses)
+	var unlocked []instanceMemSnapshot
+	for _, candidate := range snaps {
+		if !candidate.protected {
+			unlocked = append(unlocked, candidate)
+		}
+	}
+	victim, ok := pickEmergencyVictim(unlocked)
+	if !ok {
+		victim, ok = pickEmergencyVictim(snaps)
+	}
 	if !ok {
 		// Nothing of ours worth killing — pressure is external. earlyoom and
 		// the host sysctls are the remaining layers; make sure it's on record.
@@ -247,6 +257,7 @@ func (g *EmergencyGuardian) tick() {
 		return
 	}
 
+	victim.pressureTrigger = trigger
 	if g.killInstance(victim) {
 		g.lastKill = time.Now()
 		g.logger.Log("system.emergency_kill", map[string]any{
@@ -268,7 +279,7 @@ func (g *EmergencyGuardian) tick() {
 // markSubprocessExited, so jobs fail cleanly rather than hanging.
 func (g *EmergencyGuardian) forceKill(victim instanceMemSnapshot) bool {
 	inst := g.mgr.Get(victim.InstanceID)
-	if inst == nil {
+	if inst == nil || inst != victim.owner || (!victim.managed && victim.PID <= 0) {
 		return false
 	}
 	slog.Error("emergency guardian: force-killing instance to protect the host",
@@ -278,8 +289,60 @@ func (g *EmergencyGuardian) forceKill(victim instanceMemSnapshot) bool {
 		"tree_vram_gb", victim.TreeVRAMGB,
 		"configured_gb", victim.ConfiguredGB,
 		"active_jobs", inst.ActiveJobs())
-	inst.Kill()
-	g.mgr.ReleaseMemoryFor(inst)
+	// Re-measure the same victim and pressure immediately before claiming
+	// teardown. A recovered host, reclaimed cache, or stale worker does
+	// not authorize breaking a lock.
+	killed := inst.killObserved(victim.witness, safetyEmergencyGuardian, func() bool {
+		if g.mgr.Get(victim.InstanceID) != inst {
+			return false
+		}
+		var actual float64
+		if victim.managed {
+			inst.mu.Lock()
+			if !inst.matchesWorkerLocked(victim.witness) || inst.qwenLaunched == nil || inst.qwenLaunched.managed == nil {
+				inst.mu.Unlock()
+				return false
+			}
+			s := inst.qwenLaunched.managed.freshMemorySample(inst.projectRoot)
+			inst.mu.Unlock()
+			// Only actual stable membership observations are evidence.
+			// A known component is a lower bound; unknown is never used
+			// as permission to kill an instance.
+			if !s.vramKnown && s.vramGB <= 0 && !s.rssKnown {
+				return false
+			}
+			if s.vramKnown || s.vramGB > 0 {
+				actual += s.vramGB
+			}
+			if s.rssKnown {
+				actual += s.rssGB
+			}
+		} else {
+			actual = treeRSSAnonMB(victim.PID)/1024 + float64(treeVRAMBytes(victim.PID, GetPerProcessVRAM()))/(1024*1024*1024)
+		}
+		if actual < emergencyMinFootprintGB {
+			return false
+		}
+		mi, err := g.readMeminfo()
+		if err != nil {
+			return false
+		}
+		if mi.AvailableGB < g.floorGB {
+			return true
+		}
+		return victim.pressureTrigger == "mem_free" && g.memFreeFloorGB > 0 && mi.FreeGB < g.memFreeFloorGB &&
+			(!shouldDropCache(mi, g.memFreeFloorGB) || (!g.lastDrop.IsZero() && !g.lastDropRecovered && time.Since(g.lastDrop) < emergencyDropCooldown))
+	}, func() bool {
+		if victim.managed {
+			return isQwenProfileModel(inst.ModelID) && inst.qwenLaunched != nil && inst.qwenLaunched.managed != nil &&
+				inst.qwenLaunched.managed.dir != nil && (inst.state == "loaded" || inst.state == "active" || inst.state == "loading" || inst.state == "error")
+		}
+		return inst.cmd != nil && inst.cmd.Process != nil && inst.cmd.Process.Pid == victim.PID &&
+			(inst.state == "loaded" || inst.state == "active" || inst.state == "loading")
+	})
+	if !killed {
+		return false
+	}
 	return true
 }
 
@@ -293,6 +356,9 @@ func pickEmergencyVictim(snaps []instanceMemSnapshot) (instanceMemSnapshot, bool
 	bestTotal := 0.0
 	found := false
 	for _, s := range snaps {
+		if s.managed && !s.vramKnown && s.TreeVRAMGB <= 0 && !s.rssKnown {
+			continue
+		}
 		total := s.TreeRSSGB + s.TreeVRAMGB
 		if total < emergencyMinFootprintGB {
 			continue
@@ -324,25 +390,40 @@ func pickEmergencyVictim(snaps []instanceMemSnapshot) (instanceMemSnapshot, bool
 // safetensors buffers) is precisely the historical machine-killer — the
 // per-worker CUDA cap bounds its GPU side but not its host RSS — so the
 // guardian must be able to see and shoot loading instances too.
-func (m *InstanceManager) snapshotKillableInstances(pidVRAM map[int]int64) []instanceMemSnapshot {
+func (m *InstanceManager) snapshotKillableInstances(observation perProcessVRAMObservation, witnesses ...qwenGPUWitnesses) []instanceMemSnapshot {
 	type pending struct {
-		id      string
-		modelID string
-		pid     int
+		id        string
+		modelID   string
+		pid       int
+		owner     *Instance
+		witness   workerSafetyWitness
+		protected bool
 	}
 	m.mu.RLock()
 	var pendings []pending
+	var managed []instanceMemSnapshot
 	for _, inst := range m.instances {
-		state := inst.State()
-		if state != "loaded" && state != "active" && state != "loading" {
+		inst.mu.Lock()
+		state := inst.state
+		if state != "loaded" && state != "active" && state != "loading" && !(isQwenProfileModel(inst.ModelID) && state == "error" && inst.vramHeld) {
+			inst.mu.Unlock()
 			continue
 		}
-		inst.mu.Lock()
+		if isQwenProfileModel(inst.ModelID) {
+			s := qwenCheckGPUWitnessLocked(inst, inst.qwenMemoryLocked(observation, true), witnesses)
+			managed = append(managed, instanceMemSnapshot{InstanceID: inst.InstanceID, ModelID: inst.ModelID,
+				PID: s.pid, TreeVRAMGB: s.vramGB, TreeRSSGB: s.rssGB, ConfiguredGB: inst.memoryGB,
+				owner: inst, witness: inst.workerWitnessLocked(), protected: inst.residencyProtectedLocked(),
+				managed: true, vramKnown: s.vramKnown, rssKnown: s.rssKnown})
+			inst.mu.Unlock()
+			continue
+		}
 		if inst.cmd != nil && inst.cmd.Process != nil {
 			pendings = append(pendings, pending{
 				id:      inst.InstanceID,
 				modelID: inst.ModelID,
 				pid:     inst.cmd.Process.Pid,
+				owner:   inst, witness: inst.workerWitnessLocked(), protected: inst.residencyProtectedLocked(),
 			})
 		}
 		inst.mu.Unlock()
@@ -354,15 +435,16 @@ func (m *InstanceManager) snapshotKillableInstances(pidVRAM map[int]int64) []ins
 	})
 	m.mu.RUnlock()
 
-	out := make([]instanceMemSnapshot, 0, len(pendings))
+	out := append(make([]instanceMemSnapshot, 0, len(pendings)+len(managed)), managed...)
 	for _, p := range pendings {
 		out = append(out, instanceMemSnapshot{
 			InstanceID:   p.id,
 			ModelID:      p.modelID,
 			PID:          p.pid,
-			TreeVRAMGB:   float64(treeVRAMBytes(p.pid, pidVRAM)) / (1024 * 1024 * 1024),
+			TreeVRAMGB:   float64(treeVRAMBytes(p.pid, observation.bytesByPID)) / (1024 * 1024 * 1024),
 			TreeRSSGB:    treeRSSAnonMB(p.pid) / 1024,
 			ConfiguredGB: configuredByModel[p.modelID],
+			owner:        p.owner, witness: p.witness, protected: p.protected,
 		})
 	}
 	return out

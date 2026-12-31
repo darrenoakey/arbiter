@@ -1395,3 +1395,17 @@ func (s *Store) GetActiveJobs() ([]*Job, error) {
 	}
 	return jobs, rows.Err()
 }
+
+// FailRunningAttempt only changes the exact running dispatch observed by a
+// watchdog. A requeued or newly scheduled/running attempt of the same job
+// id, or an already terminal result, must not be overwritten.
+func (s *Store) FailRunningAttempt(jobID string, startedAt float64, errMsg string, finishedAt float64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Exec("UPDATE jobs SET state='failed', error=?, finished_at=? WHERE id=? AND state='running' AND started_at=?", errMsg, finishedAt, jobID, startedAt)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}

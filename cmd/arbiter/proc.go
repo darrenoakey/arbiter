@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,9 +39,15 @@ type Instance struct {
 	// seam is in place and the scheduler can route through it in Phase 2.
 	backend Backend
 
-	mu         sync.Mutex
-	state      string // "stopped", "starting", "loading", "loaded", "unloading", "error"
-	activeJobs int32  // atomic
+	mu                  sync.Mutex
+	teardownMu          sync.Mutex        // serialize process start and teardown (not readLoop)
+	state               string            // "stopped", "starting", "loading", "loaded", "unloading", "error"
+	residencyLockedAt   time.Time         // under inst.mu
+	residencyLostReason string            // nonempty when requested residency failed
+	workerEpoch         uint64            // guarded by inst.mu; advances before each new spawn attempt
+	qwenRegistration    uint8             // manager-owned monotonic registration; under inst.mu
+	qwenLaunched        *qwenWorkerLaunch // exact immutable settings and epoch of the actual process
+	activeJobs          int32             // atomic
 	// loadInFlight is a try-lock for the ensureLoaded reserve+Load critical
 	// section. It is deliberately separate from `state`: Spawn() early-returns
 	// when state is anything other than stopped/error, so pre-setting state to
@@ -107,12 +115,15 @@ type Instance struct {
 	// 0%. The GPU-idle watchdog requires BOTH an idle GPU and this silence
 	// before it calls a worker hung (see gpu_idle_watchdog.go). Zero means the
 	// worker has never emitted anything, which counts as silent.
+	outputMu        sync.Mutex // final watchdog observation vs fresh output
 	lastOutputNanos atomic.Int64
 }
 
 // noteOutput records that the worker subprocess just produced output. Called on
 // spawn and for every stdout/stderr line; cheap enough for a chatty adapter.
 func (inst *Instance) noteOutput() {
+	inst.outputMu.Lock()
+	defer inst.outputMu.Unlock()
 	inst.lastOutputNanos.Store(time.Now().UnixNano())
 }
 
@@ -138,6 +149,8 @@ func (t outputTapReader) Read(p []byte) (int, error) {
 
 // NoteOutputAt records worker output at an explicit time (tests use a fake clock).
 func (inst *Instance) NoteOutputAt(at time.Time) {
+	inst.outputMu.Lock()
+	defer inst.outputMu.Unlock()
 	inst.lastOutputNanos.Store(at.UnixNano())
 }
 
@@ -228,6 +241,7 @@ func (inst *Instance) setState(state string) {
 			inst.loadedAt = inst.lastActive
 		}
 	case "stopped", "unloading", "error":
+		inst.loseResidencyLocked("worker_state_" + state)
 		inst.loadedAt = time.Time{}
 	}
 	inst.mu.Unlock()
@@ -249,6 +263,9 @@ func (inst *Instance) ActiveJobs() int {
 func (inst *Instance) PID() int {
 	inst.mu.Lock()
 	defer inst.mu.Unlock()
+	if isQwenProfileModel(inst.ModelID) {
+		return inst.qwenMainPIDLocked()
+	}
 	if inst.cmd == nil || inst.cmd.Process == nil {
 		return 0
 	}
@@ -276,6 +293,14 @@ func (inst *Instance) PendingJobIDs() []string {
 // arbiter's memory bookkeeping. Returns 0 if not running or on non-Linux.
 func (inst *Instance) RSSAnon() float64 {
 	inst.mu.Lock()
+	if isQwenProfileModel(inst.ModelID) {
+		s := inst.qwenMemoryLocked(perProcessVRAMObservation{}, true)
+		inst.mu.Unlock()
+		if s.rssKnown {
+			return s.rssGB * 1024
+		}
+		return 0 // unavailable, never a reservation adjustment
+	}
 	cmd := inst.cmd
 	inst.mu.Unlock()
 	if cmd == nil || cmd.Process == nil {
@@ -296,19 +321,40 @@ func (inst *Instance) LastActive() time.Time {
 
 // Spawn starts the Python subprocess if not already running.
 func (inst *Instance) Spawn() error {
+	inst.teardownMu.Lock()
+	defer inst.teardownMu.Unlock()
 	inst.mu.Lock()
 	defer inst.mu.Unlock()
 
 	if inst.state != "stopped" && inst.state != "error" {
-		return nil // already running
+		return inst.qwenWorkerCurrentLocked() // revalidate actual running Qwen generation
 	}
-	workerConfig := ModelConfig{
-		WorkerCmd:     cloneStrings(inst.workerCmd),
-		AdapterParams: cloneAdapterParams(inst.adapterParams),
+	if isQwenProfileModel(inst.ModelID) && inst.state == "error" && inst.cmd != nil {
+		return qwenResidencyStillHeldError{fmt.Errorf("Qwen4 previous worker requires accounted teardown")}
+	}
+	if inst.readerDone != nil {
+		select {
+		case <-inst.readerDone:
+		default:
+			return fmt.Errorf("previous worker reader still active")
+		}
+	}
+	inst.workerEpoch++
+	workerConfig, err := inst.workerExecutionConfigLocked()
+	if err != nil {
+		inst.state = "error"
+		return fmt.Errorf("worker execution policy: %w", err)
 	}
 	if err := validateModelWorkerPolicy(inst.projectRoot, inst.ModelID, workerConfig, true); err != nil {
 		inst.state = "error"
 		return fmt.Errorf("worker execution policy: %w", err)
+	}
+	var qwenFingerprint [32]byte
+	if isQwenProfileModel(inst.ModelID) {
+		qwenFingerprint, err = qwenLaunchFingerprint(workerConfig)
+		if err != nil {
+			return fmt.Errorf("worker execution policy: %w", err)
+		}
 	}
 	executable, err := resolveWorkerExecutable(inst.projectRoot, inst.workerCmd, inst.pythonBin)
 	if err != nil {
@@ -345,6 +391,15 @@ func (inst *Instance) Spawn() error {
 	// Arbiter's own parent process never reach the worker.
 	cmd.Env = buildCleanWorkerEnvironment(inst.projectRoot, cmd.Path, inst.memoryGB, workerConfig.AdapterParams)
 
+	var qwenUnit *qwenManagedUnit
+	if isQwenProfileModel(inst.ModelID) {
+		cmd, qwenUnit, err = qwenManagedCommand(cmd)
+		if err != nil {
+			inst.state = "error"
+			return err
+		}
+	}
+
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		inst.state = "error"
@@ -361,8 +416,24 @@ func (inst *Instance) Spawn() error {
 		return fmt.Errorf("stderr pipe: %w", err)
 	}
 
+	if qwenUnit != nil {
+		if inst.manager == nil || inst.manager.qwenLedger == nil {
+			inst.state = "error"
+			return fmt.Errorf("Qwen durable generation owner unavailable")
+		}
+		if err := inst.manager.qwenLedger.begin(qwenUnit.name, inst.memoryGB); err != nil {
+			inst.state = "error"
+			return qwenResidencyStillHeldError{err}
+		}
+	}
+
 	if err := cmd.Start(); err != nil {
 		inst.state = "error"
+		if qwenUnit != nil {
+			if clearErr := inst.manager.qwenLedger.retire(qwenUnit.name); clearErr != nil {
+				return qwenResidencyStillHeldError{clearErr}
+			}
+		}
 		return fmt.Errorf("start subprocess: %w", err)
 	}
 
@@ -370,7 +441,7 @@ func (inst *Instance) Spawn() error {
 	// LTX-2 and other heavy workers can use tens of GB of RAM; we want the OOM
 	// killer to prefer them over the Go server and the auto process manager.
 	// Writing to /proc/<pid>/oom_score_adj is Linux-only; silently ignored elsewhere.
-	if cmd.Process != nil {
+	if cmd.Process != nil && qwenUnit == nil {
 		oomPath := fmt.Sprintf("/proc/%d/oom_score_adj", cmd.Process.Pid)
 		_ = os.WriteFile(oomPath, []byte("500"), 0o644)
 	}
@@ -387,6 +458,9 @@ func (inst *Instance) Spawn() error {
 	inst.stdout.Buffer(make([]byte, 256*1024), 96*1024*1024)
 	inst.stderr = stderr
 	inst.readerDone = make(chan struct{})
+	if isQwenProfileModel(inst.ModelID) {
+		inst.qwenLaunched = &qwenWorkerLaunch{fingerprint: qwenFingerprint, epoch: inst.workerEpoch, cmd: cmd, readerDone: inst.readerDone, managed: qwenUnit, writeGate: make(chan struct{}, 1)}
+	}
 	inst.state = "unloaded"
 	inst.noteOutput() // a freshly spawned worker is alive, even before it logs
 
@@ -403,7 +477,22 @@ func (inst *Instance) Spawn() error {
 	// Background reader dispatches responses by req_id
 	go inst.readLoop()
 
-	slog.Info("adapter subprocess started", "instance", inst.InstanceID, "pid", cmd.Process.Pid)
+	if qwenUnit != nil {
+		if err := qwenUnit.bind(executable); err != nil {
+			inst.state = "error"
+			return qwenResidencyStillHeldError{err}
+		}
+		if err := inst.manager.qwenLedger.bind(qwenUnit); err != nil {
+			inst.state = "error"
+			return qwenResidencyStillHeldError{err}
+		}
+	}
+
+	pid := cmd.Process.Pid
+	if qwenUnit != nil {
+		pid = qwenUnit.receipt.mainPID
+	}
+	slog.Info("adapter subprocess started", "instance", inst.InstanceID, "pid", pid)
 	return nil
 }
 
@@ -492,7 +581,13 @@ func (inst *Instance) readLoop() {
 // exhausted the budget with phantom allocations (observed: 83 GB phantom from
 // llm:gemma4-26b @ 80.8 GB after one max_runtime_seconds kill).
 func (inst *Instance) markSubprocessExited() {
+	manager := inst.manager
+	if manager != nil {
+		manager.mu.Lock()
+		defer manager.mu.Unlock()
+	}
 	inst.mu.Lock()
+	inst.loseResidencyLocked("worker_process_exit")
 	deliberateShutdown := inst.state == "unloading" || inst.state == "stopped"
 	if deliberateShutdown {
 		slog.Info("readLoop exited after deliberate shutdown", "instance", inst.InstanceID, "state", inst.state)
@@ -508,13 +603,24 @@ func (inst *Instance) markSubprocessExited() {
 	// failed on the phantom 56GB, 30s cooldown, denoise2 reloaded — an 8-minute
 	// load wasted per cycle, forever (the same gemma job aged, won, and lost
 	// five times in a row without ever running).
+	if isQwenProfileModel(inst.ModelID) {
+		// EOF/invalid worker output is not proof that the engine descendants
+		// released their memory. Keep the actual launch handle and reservation
+		// until guarded process teardown confirms cleanup.
+		inst.loadedAt = time.Time{}
+		if inst.stdin != nil {
+			_ = inst.stdin.Close()
+			inst.stdin = nil
+		}
+		inst.mu.Unlock()
+		return
+	}
 	heldGB := 0.0
 	if inst.vramHeld {
 		heldGB = inst.memoryGB
 		inst.vramHeld = false
 	}
 	inst.loadedAt = time.Time{} // residency ended
-	manager := inst.manager
 	if inst.stdin != nil {
 		if err := inst.stdin.Close(); err != nil {
 			slog.Debug("close worker stdin after exit", "instance", inst.InstanceID, "error", err)
@@ -524,23 +630,38 @@ func (inst *Instance) markSubprocessExited() {
 	inst.cmd = nil
 	inst.mu.Unlock()
 	if heldGB > 0 && manager != nil {
-		manager.ReleaseMemory(heldGB)
+		manager.usedGB = max(0, manager.usedGB-heldGB)
 	}
 }
 
 // sendAndReceive sends a command and waits for the response.
 // Uses the background readLoop to dispatch responses by req_id.
 func (inst *Instance) sendAndReceive(cmd map[string]any) (*WorkerResponse, error) {
+	return inst.sendAndReceiveTimed(cmd, 0, nil)
+}
+
+func (inst *Instance) sendAndReceiveTimed(cmd map[string]any, timeout time.Duration, onTimeout func()) (*WorkerResponse, error) {
 	data, _ := json.Marshal(cmd)
 	data = append(data, '\n')
+	if isQwenProfileModel(inst.ModelID) && len(data) > maxNativeQwenCommandBytes {
+		return nil, errNativeQwenOversize
+	}
 
 	inst.mu.Lock()
 	if inst.stdin == nil {
 		inst.mu.Unlock()
 		return nil, fmt.Errorf("subprocess not running")
 	}
+	if cmd["cmd"] == "load" || cmd["cmd"] == "infer" {
+		if err := inst.qwenWorkerCurrentLocked(); err != nil {
+			inst.mu.Unlock()
+			return nil, err
+		}
+	}
 	stdin := inst.stdin
-	inst.mu.Unlock()
+	launch := inst.qwenLaunched
+	witness := inst.workerWitnessLocked()
+	readerDone := inst.readerDone
 
 	// Register pending channel for this request
 	reqID, _ := cmd["req_id"].(string)
@@ -551,12 +672,31 @@ func (inst *Instance) sendAndReceive(cmd map[string]any) (*WorkerResponse, error
 	inst.pendingMu.Lock()
 	inst.pending[reqID] = ch
 	inst.pendingMu.Unlock()
-
-	if _, err := stdin.Write(data); err != nil {
+	inst.mu.Unlock()
+	if timeout > 0 {
+		timer := time.AfterFunc(timeout, func() {
+			if inst.killObserved(witness, safetyInferenceTimeout, nil, func() bool {
+				return inst.state == "loaded" && inst.pending[reqID] == ch
+			}) && onTimeout != nil {
+				onTimeout()
+			}
+		})
+		defer timer.Stop()
+	}
+	var writeErr error
+	if isQwenProfileModel(inst.ModelID) {
+		writeErr = launch.writeQwenRecord(context.Background(), stdin, data)
+		inst.noteQwenCommandPoison(launch)
+	} else {
+		_, writeErr = stdin.Write(data)
+	}
+	if writeErr != nil {
 		inst.pendingMu.Lock()
-		delete(inst.pending, reqID)
+		if inst.pending[reqID] == ch {
+			delete(inst.pending, reqID)
+		}
 		inst.pendingMu.Unlock()
-		return nil, fmt.Errorf("write to subprocess: %w", err)
+		return nil, fmt.Errorf("write to subprocess: %w", writeErr)
 	}
 
 	// Wait for response, but also watch for subprocess death.
@@ -567,10 +707,12 @@ func (inst *Instance) sendAndReceive(cmd map[string]any) (*WorkerResponse, error
 	select {
 	case raw = <-ch:
 		// Normal path: response arrived (may be a "subprocess died" error from readLoop).
-	case <-inst.readerDone:
+	case <-readerDone:
 		// readLoop already exited. Check if it sent to ch before closing.
 		inst.pendingMu.Lock()
-		delete(inst.pending, reqID)
+		if inst.pending[reqID] == ch {
+			delete(inst.pending, reqID)
+		}
 		inst.pendingMu.Unlock()
 		select {
 		case raw = <-ch:
@@ -593,6 +735,19 @@ func (inst *Instance) Load(device string) error {
 	}
 
 	inst.mu.Lock()
+	var qwenLaunch *qwenWorkerLaunch
+	if isQwenProfileModel(inst.ModelID) {
+		if err := inst.qwenWorkerCurrentLocked(); err != nil {
+			inst.mu.Unlock()
+			return err
+		}
+		if inst.state != "unloaded" {
+			inst.mu.Unlock()
+			return fmt.Errorf("Qwen4 load requires an unloaded worker")
+		}
+		qwenLaunch = inst.qwenLaunched
+		qwenLaunch.enginePossible = true
+	}
 	inst.state = "loading"
 	// Reset the activity timestamp so the model-health watchdog measures the
 	// "loading stuck" timeout from the start of THIS load attempt, not from
@@ -605,25 +760,61 @@ func (inst *Instance) Load(device string) error {
 	resp, err := inst.sendAndReceive(map[string]any{"cmd": "load", "device": device})
 	if err != nil {
 		inst.mu.Lock()
+		if qwenLaunch != nil {
+			if inst.qwenLaunched == qwenLaunch && inst.cmd == qwenLaunch.cmd && inst.state == "loading" {
+				inst.state = "error"
+			}
+			inst.mu.Unlock()
+			return qwenResidencyStillHeldError{err}
+		}
 		inst.state = "error"
 		inst.mu.Unlock()
 		return fmt.Errorf("load failed: %w", err)
 	}
 	if resp.Status != "ok" {
 		inst.mu.Lock()
+		if qwenLaunch != nil {
+			if inst.qwenLaunched == qwenLaunch && inst.cmd == qwenLaunch.cmd && inst.state == "loading" {
+				inst.state = "error"
+			}
+			inst.mu.Unlock()
+			return qwenResidencyStillHeldError{fmt.Errorf("load failed: %s", resp.Error)}
+		}
 		inst.state = "error"
 		inst.mu.Unlock()
 		return fmt.Errorf("load failed: %s", resp.Error)
 	}
 
 	inst.mu.Lock()
+	if qwenLaunch != nil {
+		if inst.qwenLaunched != qwenLaunch || inst.cmd != qwenLaunch.cmd {
+			inst.mu.Unlock()
+			return qwenResidencyStillHeldError{fmt.Errorf("worker generation changed during load")}
+		}
+		if err := inst.qwenWorkerCurrentLocked(); err != nil {
+			// A successful load means physical residency may still
+			// exist. Record the actual loaded phase, never admit work,
+			// and preserve its reservation until accounted retirement.
+			if inst.state == "loading" {
+				inst.state = "loaded"
+				inst.lastActive = time.Now()
+				inst.loadedAt = inst.lastActive
+			}
+			inst.mu.Unlock()
+			return qwenResidencyStillHeldError{err}
+		}
+	}
 	// Only mark loaded if state is still "loading". The subprocess may have
 	// died between receiving the load response and this point; readLoop would
 	// already have set state to "error" and cleared cmd. Don't overwrite that.
 	if inst.state != "loading" {
 		state := inst.state
 		inst.mu.Unlock()
-		return fmt.Errorf("load failed: subprocess died after load response (state=%s)", state)
+		err := fmt.Errorf("load failed: subprocess died after load response (state=%s)", state)
+		if qwenLaunch != nil {
+			return qwenResidencyStillHeldError{err}
+		}
+		return err
 	}
 	inst.state = "loaded"
 	inst.lastActive = time.Now() // start keepalive timer from load time
@@ -637,14 +828,17 @@ func (inst *Instance) Load(device string) error {
 // InferRaw sends an inference command without managing activeJobs.
 // Used when the caller (scheduler) manages the reservation itself.
 func (inst *Instance) InferRaw(jobID, jobType string, params json.RawMessage, outputDir string) (*WorkerResponse, error) {
-	return inst.sendAndReceive(map[string]any{
+	return inst.inferRawTimed(jobID, jobType, params, outputDir, 0, nil)
+}
+func (inst *Instance) inferRawTimed(jobID, jobType string, params json.RawMessage, outputDir string, timeout time.Duration, onTimeout func()) (*WorkerResponse, error) {
+	return inst.sendAndReceiveTimed(map[string]any{
 		"cmd":        "infer",
 		"req_id":     jobID,
 		"params":     json.RawMessage(params),
 		"output_dir": outputDir,
 		"job_id":     jobID,
 		"job_type":   jobType,
-	})
+	}, timeout, onTimeout)
 }
 
 // GetPort queries the llm-worker for its llama-server port.
@@ -686,25 +880,43 @@ func (inst *Instance) Cancel() error {
 //
 // Refuses only when running this would corrupt in-flight work (active jobs)
 // or race with a concurrent load.
-func (inst *Instance) Unload() error {
-	if inst.ActiveJobs() > 0 {
-		return fmt.Errorf("refusing to unload %s: %d active jobs", inst.InstanceID, inst.ActiveJobs())
+func (inst *Instance) Unload() error { _, err := inst.unloadAccounted(); return err }
+func (inst *Instance) unloadAccounted() (float64, error) {
+	inst.teardownMu.Lock()
+	defer inst.teardownMu.Unlock()
+	if err := inst.beginUnload(); err != nil {
+		return 0, err
 	}
-	if inst.State() == "loading" {
-		return fmt.Errorf("refusing to unload %s: currently loading", inst.InstanceID)
+	return inst.unloadClaimed()
+}
+func (m *InstanceManager) unloadHardPressure(inst *Instance, w workerSafetyWitness) (float64, error) {
+	inst.teardownMu.Lock()
+	defer inst.teardownMu.Unlock()
+	// Revalidate the exact registered worker and actual physical pressure
+	// immediately before breaking its residency; never use an old batch's
+	// estimated overage or routine headroom as authority.
+	if m.Get(inst.InstanceID) != inst || m.ActualVRAMGB() <= m.BudgetGB() {
+		return 0, fmt.Errorf("hard pressure resolved or victim changed")
 	}
-
+	if err := inst.beginHardUnload(w); err != nil {
+		return 0, err
+	}
+	return inst.unloadClaimed()
+}
+func (inst *Instance) unloadClaimed() (float64, error) {
 	inst.mu.Lock()
-	inst.state = "unloading"
-	inst.loadedAt = time.Time{} // residency ended
 	stdin := inst.stdin
+	held := 0.0
+	if inst.vramHeld {
+		held = inst.memoryGB
+	}
 	inst.mu.Unlock()
 	slog.Info("unloading model — initiating tree kill", "instance", inst.InstanceID)
 
 	// Fire-and-forget courtesy hint to the worker. Don't wait — Kill() has
 	// its own grace window and will SIGKILL anything that doesn't exit on
 	// its own.
-	if stdin != nil {
+	if stdin != nil && !isQwenProfileModel(inst.ModelID) {
 		go func() {
 			data, _ := json.Marshal(map[string]any{"cmd": "unload"})
 			if _, err := stdin.Write(append(data, '\n')); err != nil {
@@ -714,9 +926,11 @@ func (inst *Instance) Unload() error {
 	}
 
 	// THE unload: tree kill with retries until the entire subtree is gone.
-	inst.Kill()
+	if !inst.killGuardedUnderTeardown(0, nil) {
+		return 0, fmt.Errorf("worker teardown not confirmed")
+	}
 	slog.Info("unload complete — process tree obliterated", "instance", inst.InstanceID)
-	return nil
+	return held, nil
 }
 
 // Kill terminates the subprocess AND every descendant (vllm serve →
@@ -736,36 +950,177 @@ func (inst *Instance) Unload() error {
 // This is the "release the GPU at all costs" path — we don't trust state
 // transitions, we verify by polling /proc.
 func (inst *Instance) Kill() {
+	inst.teardownMu.Lock()
+	defer inst.teardownMu.Unlock()
+	inst.killGuardedUnderTeardown(0, nil)
+}
+func (inst *Instance) killOnServiceShutdown() {
+	inst.teardownMu.Lock()
+	defer inst.teardownMu.Unlock()
+	inst.killGuardedUnderTeardown(safetyServiceShutdown, nil)
+}
+
+// Caller holds teardownMu. Both instance and pending locks protect the
+// final observation and state transition. No process I/O before admission.
+func (inst *Instance) killGuardedUnderTeardown(reason safetyReason, verify func() bool) bool {
+	allowLocked := reason == safetyServiceShutdown || (reason.String() != "" && verify != nil)
+	if reason != 0 && !allowLocked {
+		return false
+	}
 	inst.mu.Lock()
+	inst.pendingMu.Lock()
+	inst.outputMu.Lock()
+	if (verify != nil && !verify()) || (inst.residencyProtectedLocked() && !allowLocked) {
+		inst.outputMu.Unlock()
+		inst.pendingMu.Unlock()
+		inst.mu.Unlock()
+		return false
+	}
+	if allowLocked {
+		inst.loseResidencyLocked(reason.String())
+	}
 	var rootPid int
-	var rootCmd *exec.Cmd
+	rootCmd := inst.cmd
+	qwenLaunch := inst.qwenLaunched
 	prevReaderDone := inst.readerDone
-	if inst.cmd != nil && inst.cmd.Process != nil {
-		rootPid = inst.cmd.Process.Pid
-		rootCmd = inst.cmd
-		// One graceful attempt — well-behaved workers will release CUDA cleanly.
-		if inst.stdin != nil {
-			data, _ := json.Marshal(map[string]any{"cmd": "shutdown"})
-			if _, err := inst.stdin.Write(append(data, '\n')); err != nil {
-				slog.Debug("send worker shutdown", "instance", inst.InstanceID, "error", err)
-			}
-			if err := inst.stdin.Close(); err != nil {
-				slog.Debug("close worker stdin", "instance", inst.InstanceID, "error", err)
+	stdin := inst.stdin
+	if rootCmd != nil && rootCmd.Process != nil {
+		rootPid = rootCmd.Process.Pid
+	}
+	inst.workerEpoch++
+	inst.state = "unloading"
+	inst.loadedAt = time.Time{}
+	inst.stdin = nil
+	if !isQwenProfileModel(inst.ModelID) {
+		inst.cmd = nil
+	}
+	inst.outputMu.Unlock()
+	inst.pendingMu.Unlock()
+	inst.mu.Unlock()
+	// Publish stopped only AFTER old accounting is retired while the
+	// teardown guard still excludes a new worker.
+	cleanupConfirmed := false
+	defer func() {
+		if cleanupConfirmed && inst.manager != nil {
+			inst.manager.ReleaseMemoryFor(inst)
+		}
+		inst.mu.Lock()
+		if inst.state == "unloading" {
+			if cleanupConfirmed {
+				inst.cmd = nil
+				if isQwenProfileModel(inst.ModelID) {
+					if inst.qwenLaunched != nil && inst.qwenLaunched.managed != nil && inst.qwenLaunched.managed.dir != nil {
+						_ = inst.qwenLaunched.managed.dir.Close()
+						inst.qwenLaunched.managed.dir = nil
+					}
+					inst.qwenLaunched = nil
+					inst.readerDone = nil
+				}
+				inst.state = "stopped"
+			} else {
+				inst.state = "error"
 			}
 		}
+		inst.mu.Unlock()
+	}()
+	if isQwenProfileModel(inst.ModelID) {
+		// Qwen's precise process ownership is not established by the
+		// legacy global pattern reap or a post-root PPID scan. Do not
+		// invoke either on this path. Close the actual owned worker's
+		// control pipe so its EOF handler can stop its child; if needed
+		// signal only the retained root process handle.
+		if stdin != nil {
+			_ = stdin.Close()
+		}
+		if qwenLaunch == nil || rootCmd == nil || qwenLaunch.cmd != rootCmd || rootCmd.Process == nil ||
+			qwenLaunch.readerDone != prevReaderDone {
+			cleanupConfirmed = qwenRootOnlyCleanupConfirmed(qwenLaunch, rootCmd, prevReaderDone, false, false)
+			return cleanupConfirmed
+		}
+		if qwenLaunch.rootWait == nil {
+			done := make(chan struct{})
+			qwenLaunch.rootWait = done
+			go func() {
+				_ = rootCmd.Wait()
+				close(done)
+			}()
+		}
+		managedConfirmed := false
+		if qwenLaunch.managed != nil {
+			// No legacy global or numerical PID teardown. The pinned
+			// cgroup is the authoritative process ownership boundary.
+			managedConfirmed = qwenLaunch.managed.killAndProveEmpty()
+			if managedConfirmed {
+				managedConfirmed = inst.manager != nil && inst.manager.qwenLedger != nil &&
+					inst.manager.qwenLedger.markEmpty(qwenLaunch.managed) == nil
+			}
+			if managedConfirmed {
+				managedConfirmed = qwenLaunch.managed.stopEmptyUnit()
+			}
+		}
+
+		rootExited := false
+		select {
+		case <-qwenLaunch.rootWait:
+			rootExited = rootCmd.ProcessState != nil
+		case <-time.After(35 * time.Second):
+			_ = rootCmd.Process.Kill()
+			select {
+			case <-qwenLaunch.rootWait:
+				// Wait has completed; a signal exit is also a genuine
+				// root retirement (Exited() is false on SIGKILL).
+				rootExited = rootCmd.ProcessState != nil
+			case <-time.After(5 * time.Second):
+			}
+		}
+		readerExited := false
+		select {
+		case <-prevReaderDone:
+			readerExited = true
+		case <-time.After(5 * time.Second):
+		}
+		if qwenLaunch.managed != nil {
+			cleanupConfirmed = managedConfirmed && rootExited && readerExited
+			if cleanupConfirmed {
+				cleanupConfirmed = inst.manager != nil && inst.manager.qwenLedger != nil &&
+					inst.manager.qwenLedger.retire(qwenLaunch.managed.name) == nil
+			}
+
+		} else {
+			cleanupConfirmed = qwenRootOnlyCleanupConfirmed(qwenLaunch, rootCmd, prevReaderDone, rootExited, readerExited)
+		}
+		if !cleanupConfirmed {
+			slog.Warn("Qwen4 residency retained: no exact owned engine-tree cleanup proof", "instance", inst.InstanceID)
+		}
+		return cleanupConfirmed
 	}
-	inst.state = "stopped"
-	inst.loadedAt = time.Time{} // residency ended
-	inst.stdin = nil
-	inst.cmd = nil
-	inst.mu.Unlock()
+
+	if stdin != nil && rootPid > 0 {
+		data, _ := json.Marshal(map[string]any{"cmd": "shutdown"})
+		if _, err := stdin.Write(append(data, '\n')); err != nil {
+			slog.Debug("send worker shutdown", "instance", inst.InstanceID, "error", err)
+		}
+		if err := stdin.Close(); err != nil {
+			slog.Debug("close worker stdin", "instance", inst.InstanceID, "error", err)
+		}
+	}
 
 	slog.Info("Kill: invoked", "instance", inst.InstanceID, "root_pid", rootPid)
 	if rootPid == 0 {
 		// Nothing in inst.cmd, but a previous Kill might have left an OS process
 		// alive that we've forgotten about. Pattern sweep is the safety net.
-		reapWorkersExcept(0)
-		return
+		if verify == nil {
+			reapWorkersExcept(0)
+		}
+		if prevReaderDone != nil {
+			select {
+			case <-prevReaderDone:
+			default:
+				return false
+			}
+		}
+		cleanupConfirmed = true
+		return true
 	}
 
 	// CRITICAL: spawn a goroutine that calls Wait() on the root cmd. Without
@@ -785,7 +1140,7 @@ func (inst *Instance) Kill() {
 	// happily spawned a SECOND worker (observed: two moondream processes both
 	// holding 17 GB). SIGKILL on a dead PID is harmless (ESRCH); SIGKILL on a
 	// live PID is what we need.
-	if err := syscall.Kill(rootPid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
+	if err := rootCmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.ESRCH) {
 		slog.Warn("Kill: root SIGKILL failed", "instance", inst.InstanceID, "pid", rootPid, "error", err)
 	}
 
@@ -807,6 +1162,12 @@ func (inst *Instance) Kill() {
 		slog.Warn("Kill: SIGKILL descendant tree",
 			"instance", inst.InstanceID, "root", rootPid, "attempt", attempt, "pids", descendants)
 		for _, pid := range descendants {
+			if pid == rootPid {
+				// The retained process handle, never its reusable numeric
+				// ID, is the authority for signalling the root.
+				_ = rootCmd.Process.Kill()
+				continue
+			}
 			if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
 				slog.Warn("Kill: descendant SIGKILL failed", "instance", inst.InstanceID, "pid", pid, "error", err)
 			}
@@ -832,14 +1193,18 @@ func (inst *Instance) Kill() {
 	// inst.stdout the old loop may consume responses meant for the new
 	// process or call markSubprocessExited at the wrong time, nilifying
 	// inst.cmd of the new process.
+	readerExited := prevReaderDone == nil
 	if prevReaderDone != nil {
 		select {
 		case <-prevReaderDone:
+			readerExited = true
 		case <-time.After(5 * time.Second):
 			slog.Warn("Kill: readLoop did not exit within 5s",
 				"instance", inst.InstanceID, "root", rootPid)
 		}
 	}
+	cleanupConfirmed = readerExited && len(lastSurvivors) == 0
+	return cleanupConfirmed
 }
 
 // pidAlive returns true if the process exists AND is not a zombie. A zombie
@@ -991,14 +1356,18 @@ type Reservation struct {
 
 // InstanceManager manages all adapter instances for all models.
 type InstanceManager struct {
-	mu           sync.RWMutex
-	instances    map[string]*Instance // instanceID -> Instance
-	byModel      map[string][]string  // modelID -> []instanceID
-	condemned    map[string]bool      // instance IDs pending removal (scale-down, permanent)
-	budgetGB     float64              // single VRAM budget limit
-	usedGB       float64
-	reservations map[string]*Reservation
-	reservedGB   float64
+	qwenLedger           *qwenGenerationLedger // configured once by production startup, lifetime owner lock
+	qwenRecoveryHeldGB   float64               // durable unresolved prior generation included in usedGB and audit
+	residencyLifecycleMu sync.Mutex            // serializes model residency changes and pool mutations
+	residencyLocks       map[string]*Instance  // under m.mu; lost locks stay visible until unlock
+	mu                   sync.RWMutex
+	instances            map[string]*Instance // instanceID -> Instance
+	byModel              map[string][]string  // modelID -> []instanceID
+	condemned            map[string]bool      // instance IDs pending removal (scale-down, permanent)
+	budgetGB             float64              // single VRAM budget limit
+	usedGB               float64
+	reservations         map[string]*Reservation
+	reservedGB           float64
 	// starvationClaim: a soft hold that lets ONE chronically starved model win
 	// the VRAM race. A model whose weights are a large fraction of the budget
 	// (e.g. an 82GB denoise in a 90GB budget) can otherwise never load while
@@ -1083,6 +1452,24 @@ func (m *InstanceManager) RemoteHostBudget(hostID string) *remoteHostBudget {
 func (m *InstanceManager) Register(inst *Instance) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if isQwenProfileModel(inst.ModelID) {
+		inst.mu.Lock()
+		defer inst.mu.Unlock()
+		if inst.qwenRegistration != qwenNeverRegistered || m.instances[inst.InstanceID] != nil {
+			return // never resurrect a retired object or replace a live identity
+		}
+		// Reload registers its replacement before retiring the old pool.
+		// Revoke old admission under the same manager lock first, while
+		// existing already-admitted operations may finish normally.
+		for _, id := range m.byModel[inst.ModelID] {
+			revokeQwenRegistration(m.instances[id])
+		}
+		inst.manager = m
+		m.instances[inst.InstanceID] = inst
+		m.byModel[inst.ModelID] = append(m.byModel[inst.ModelID], inst.InstanceID)
+		inst.qwenRegistration = qwenRegistered
+		return
+	}
 	inst.manager = m
 	m.instances[inst.InstanceID] = inst
 	m.byModel[inst.ModelID] = append(m.byModel[inst.ModelID], inst.InstanceID)
@@ -1100,6 +1487,11 @@ func (m *InstanceManager) EnsureModel(modelID string) {
 // RemoveModelRuntime removes a newly registered model whose surrounding
 // persistence transaction failed. It refuses to erase active work.
 func (m *InstanceManager) RemoveModelRuntime(modelID string) error {
+	m.residencyLifecycleMu.Lock()
+	defer m.residencyLifecycleMu.Unlock()
+	if m.hasResidencyLock(modelID) {
+		return errResidencyLocked
+	}
 	m.mu.Lock()
 	identifiers := append([]string(nil), m.byModel[modelID]...)
 	instances := make([]*Instance, 0, len(identifiers))
@@ -1115,12 +1507,20 @@ func (m *InstanceManager) RemoveModelRuntime(modelID string) error {
 	}
 	delete(m.byModel, modelID)
 	for _, identifier := range identifiers {
-		delete(m.instances, identifier)
-		delete(m.condemned, identifier)
+		revokeQwenRegistration(m.instances[identifier])
+		if inst := m.instances[identifier]; inst != nil && isQwenProfileModel(inst.ModelID) {
+			m.condemned[identifier] = true
+		} else {
+			delete(m.instances, identifier)
+			delete(m.condemned, identifier)
+		}
 	}
 	m.mu.Unlock()
 	for _, instance := range instances {
 		instance.Kill()
+		if isQwenProfileModel(instance.ModelID) && !m.forgetCleanQwenRetirement(instance) {
+			return fmt.Errorf("Qwen4 retired instance still accounted: %s", instance.InstanceID)
+		}
 	}
 	return nil
 }
@@ -1612,7 +2012,7 @@ func (m *InstanceManager) claimHeldAgainstLocked(modelID string) float64 {
 	if c.modelID == "" || c.modelID == modelID {
 		return 0
 	}
-	if time.Now().After(c.until) {
+	if time.Now().After(c.until) || c.gb > m.budgetGB-m.reservedGB-m.lockedResidentGBLocked()+1e-9 {
 		return 0
 	}
 	return c.gb
@@ -1634,8 +2034,15 @@ type starvationClaim struct {
 func (m *InstanceManager) ClaimVRAMForStarvedModel(modelID string, gb float64, ttl time.Duration) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if gb > m.budgetGB-m.reservedGB-m.lockedResidentGBLocked()+1e-9 {
+		return false
+	}
 	now := time.Now()
 	cur := m.starvationClaim
+	if cur.gb > m.budgetGB-m.reservedGB-m.lockedResidentGBLocked()+1e-9 {
+		cur = starvationClaim{}
+		m.starvationClaim = cur
+	}
 	if cur.modelID != "" && cur.modelID != modelID && now.Before(cur.until) {
 		return false
 	}
@@ -1666,7 +2073,7 @@ func (m *InstanceManager) VRAMClaimHolder() (string, float64) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	c := m.starvationClaim
-	if c.modelID == "" || time.Now().After(c.until) {
+	if c.modelID == "" || time.Now().After(c.until) || c.gb > m.budgetGB-m.reservedGB-m.lockedResidentGBLocked()+1e-9 {
 		return "", 0
 	}
 	return c.modelID, c.gb
@@ -1723,7 +2130,7 @@ func (m *InstanceManager) reclaimableIdleGBLocked(excludeModelID string) float64
 		if inst.isRemote() {
 			continue // remote residency holds zero audited spark VRAM; never reclaimable
 		}
-		if inst.State() != "loaded" || inst.ActiveJobs() > 0 {
+		if inst.State() != "loaded" || inst.ActiveJobs() > 0 || inst.residencyProtected() {
 			continue
 		}
 		total += inst.memoryGB
@@ -1769,36 +2176,58 @@ func (m *InstanceManager) BudgetGB() float64 {
 // actualVRAMFromPidMap sums actual VRAM for all known worker PIDs.
 // Caller must hold m.mu.RLock.
 func (m *InstanceManager) actualVRAMFromPidMap(pidVRAM map[int]int64) float64 {
-	var total float64
+	actual, _, _ := m.vramObservationsLocked(perProcessVRAMObservation{bytesByPID: pidVRAM})
+	return actual
+}
+
+// Observed telemetry is distinct from conservative admission pressure.
+// Known Qwen cgroup usage and its booked floor are never double-counted.
+func (m *InstanceManager) vramObservationsLocked(observation perProcessVRAMObservation, witnesses ...qwenGPUWitnesses) (actual, pressure float64, partial bool) {
+	pressure = m.qwenRecoveryHeldGB
+	partial = m.qwenRecoveryHeldGB > 0 || !observation.complete
 	for _, inst := range m.instances {
 		inst.mu.Lock()
-		if inst.cmd != nil && inst.cmd.Process != nil {
-			// Tree-sum: worker may have spawned subprocesses (llama-server,
-			// CUDA forks, ffmpeg) that hold VRAM independently.
-			bytes := treeVRAMBytes(inst.cmd.Process.Pid, pidVRAM)
-			total += float64(bytes) / (1024 * 1024 * 1024)
+		if isQwenProfileModel(inst.ModelID) {
+			s := qwenCheckGPUWitnessLocked(inst, inst.qwenMemoryLocked(observation, false), witnesses)
+			pressure += qwenBookedFloor(s, inst.vramHeld, inst.memoryGB)
+			if s.vramKnown || s.vramGB > 0 {
+				actual += s.vramGB
+			}
+			if !s.vramKnown && inst.vramHeld {
+				partial = true
+			}
+		} else if inst.cmd != nil && inst.cmd.Process != nil {
+			gb := float64(treeVRAMBytes(inst.cmd.Process.Pid, observation.bytesByPID)) / (1024 * 1024 * 1024)
+			actual += gb
+			pressure += gb
 		}
 		inst.mu.Unlock()
 	}
-	return total
+	return
 }
 
 // instanceMemSnapshot captures actual memory usage for a single loaded
 // instance. Used by the memory watchdog to detect drift between configured
 // estimates and reality.
 type instanceMemSnapshot struct {
-	InstanceID   string
-	ModelID      string
-	PID          int
-	TreeVRAMGB   float64
-	TreeRSSGB    float64
-	ConfiguredGB float64
+	InstanceID          string
+	ModelID             string
+	PID                 int
+	TreeVRAMGB          float64
+	TreeRSSGB           float64
+	ConfiguredGB        float64
+	owner               *Instance
+	witness             workerSafetyWitness
+	protected           bool
+	pressureTrigger     string
+	managed             bool
+	vramKnown, rssKnown bool
 }
 
 // snapshotInstanceMemory returns one entry per loaded instance with current
 // process-tree VRAM and RSS. pidVRAM is passed in so callers can amortise the
 // nvidia-smi exec across multiple consumers.
-func (m *InstanceManager) snapshotInstanceMemory(pidVRAM map[int]int64) []instanceMemSnapshot {
+func (m *InstanceManager) snapshotInstanceMemory(observation perProcessVRAMObservation, witnesses ...qwenGPUWitnesses) []instanceMemSnapshot {
 	type pending struct {
 		id      string
 		modelID string
@@ -1806,11 +2235,20 @@ func (m *InstanceManager) snapshotInstanceMemory(pidVRAM map[int]int64) []instan
 	}
 	m.mu.RLock()
 	var pendings []pending
+	var managed []instanceMemSnapshot
 	for _, inst := range m.instances {
 		if inst.State() != "loaded" && inst.State() != "active" {
 			continue
 		}
 		inst.mu.Lock()
+		if isQwenProfileModel(inst.ModelID) {
+			s := qwenCheckGPUWitnessLocked(inst, inst.qwenMemoryLocked(observation, true), witnesses)
+			managed = append(managed, instanceMemSnapshot{InstanceID: inst.InstanceID, ModelID: inst.ModelID,
+				PID: s.pid, TreeVRAMGB: s.vramGB, TreeRSSGB: s.rssGB, ConfiguredGB: inst.memoryGB,
+				managed: true, vramKnown: s.vramKnown, rssKnown: s.rssKnown})
+			inst.mu.Unlock()
+			continue
+		}
 		if inst.cmd != nil && inst.cmd.Process != nil {
 			pendings = append(pendings, pending{
 				id:      inst.InstanceID,
@@ -1827,13 +2265,13 @@ func (m *InstanceManager) snapshotInstanceMemory(pidVRAM map[int]int64) []instan
 	})
 	m.mu.RUnlock()
 
-	out := make([]instanceMemSnapshot, 0, len(pendings))
+	out := append(make([]instanceMemSnapshot, 0, len(pendings)+len(managed)), managed...)
 	for _, p := range pendings {
 		out = append(out, instanceMemSnapshot{
 			InstanceID:   p.id,
 			ModelID:      p.modelID,
 			PID:          p.pid,
-			TreeVRAMGB:   float64(treeVRAMBytes(p.pid, pidVRAM)) / (1024 * 1024 * 1024),
+			TreeVRAMGB:   float64(treeVRAMBytes(p.pid, observation.bytesByPID)) / (1024 * 1024 * 1024),
 			TreeRSSGB:    treeRSSAnonMB(p.pid) / 1024,
 			ConfiguredGB: configuredByModel[p.modelID],
 		})
@@ -1845,6 +2283,9 @@ func (m *InstanceManager) snapshotInstanceMemory(pidVRAM map[int]int64) []instan
 // memory watchdog after it patches local/config.json so subsequent dispatch
 // decisions use the new value without an arbiter restart.
 func (m *InstanceManager) UpdateModelMemoryGB(modelID string, newGB float64) {
+	if isQwenProfileModel(modelID) {
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	mc, ok := m.config.GetModel(modelID)
@@ -1858,25 +2299,25 @@ func (m *InstanceManager) UpdateModelMemoryGB(modelID string, newGB float64) {
 // ActualVRAMGB returns the total actual VRAM in GB used by all known worker
 // subprocesses, as reported by nvidia-smi. Returns 0 if nvidia-smi fails.
 func (m *InstanceManager) ActualVRAMGB() float64 {
-	pidVRAM := GetPerProcessVRAM()
+	witnesses := m.captureQwenGPUWitnesses()
+	observation := observePerProcessVRAM()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.actualVRAMFromPidMap(pidVRAM)
+	actual, _, _ := m.vramObservationsLocked(observation, witnesses)
+	return actual
 }
 
 // EffectiveUsedGB returns max(actual VRAM, bookkeeping allocated) + reserved.
 // This is the "true pressure" on the GPU.
 func (m *InstanceManager) EffectiveUsedGB() (effective, actual, allocated, reserved float64) {
-	actual = m.ActualVRAMGB()
+	witnesses := m.captureQwenGPUWitnesses()
+	observation := observePerProcessVRAM()
 	m.mu.RLock()
+	defer m.mu.RUnlock()
+	actual, pressure, _ := m.vramObservationsLocked(observation, witnesses)
 	allocated = m.usedGB
 	reserved = m.reservedGB
-	m.mu.RUnlock()
-	if actual > allocated {
-		effective = actual + reserved
-	} else {
-		effective = allocated + reserved
-	}
+	effective = max(pressure, allocated) + reserved
 	return
 }
 
@@ -1907,6 +2348,10 @@ func (m *InstanceManager) ReserveMemory(gb float64) bool {
 func (m *InstanceManager) reserveMemoryForModel(modelID string, gb float64) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.reserveMemoryForModelLocked(modelID, gb)
+}
+
+func (m *InstanceManager) reserveMemoryForModelLocked(modelID string, gb float64) bool {
 	claimed := m.claimHeldAgainstLocked(modelID)
 	if m.usedGB+gb > m.budgetGB-m.reservedGB-claimed {
 		slog.Info("VRAM reserve failed", "needed_gb", gb, "used_gb", m.usedGB,
@@ -1947,28 +2392,20 @@ func (m *InstanceManager) ReserveMemoryFor(inst *Instance, gb float64) bool {
 	if inst.isRemote() {
 		return true
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	inst.mu.Lock()
-	if inst.vramHeld {
-		inst.mu.Unlock()
-		return true
-	}
-	inst.mu.Unlock()
-
-	if !m.reserveMemoryForModel(inst.ModelID, gb) {
+	defer inst.mu.Unlock()
+	if isQwenProfileModel(inst.ModelID) && (m.instances[inst.InstanceID] != inst || inst.qwenRegistration != qwenRegistered || gb != inst.memoryGB) {
 		return false
 	}
-
-	inst.mu.Lock()
 	if inst.vramHeld {
-		// Lost the race: another goroutine reserved for this instance between
-		// our check and now. Give back the extra reservation we just took so
-		// usedGB stays consistent, and report success — it IS reserved.
-		inst.mu.Unlock()
-		m.ReleaseMemory(gb)
 		return true
 	}
+	if !m.reserveMemoryForModelLocked(inst.ModelID, gb) {
+		return false
+	}
 	inst.vramHeld = true
-	inst.mu.Unlock()
 	return true
 }
 
@@ -1991,15 +2428,16 @@ func (m *InstanceManager) ReleaseMemoryFor(inst *Instance) float64 {
 	if inst.isRemote() {
 		return 0
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	inst.mu.Lock()
+	defer inst.mu.Unlock()
 	if !inst.vramHeld {
-		inst.mu.Unlock()
 		return 0
 	}
 	gb := inst.memoryGB
 	inst.vramHeld = false
-	inst.mu.Unlock()
-	m.ReleaseMemory(gb)
+	m.usedGB = max(0, m.usedGB-gb)
 	return gb
 }
 
@@ -2016,6 +2454,11 @@ func (m *InstanceManager) ReleaseMemoryFor(inst *Instance) float64 {
 // No-op if instance doesn't currently hold VRAM, or if targetGB >= current.
 // Returns the GB freed.
 func (m *InstanceManager) ShrinkReservationFor(inst *Instance, targetGB float64) float64 {
+	if isQwenProfileModel(inst.ModelID) {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	inst.mu.Lock()
 	if !inst.vramHeld {
 		inst.mu.Unlock()
@@ -2029,14 +2472,11 @@ func (m *InstanceManager) ShrinkReservationFor(inst *Instance, targetGB float64)
 	freed := current - targetGB
 	inst.memoryGB = targetGB
 	inst.mu.Unlock()
-
-	m.mu.Lock()
 	m.usedGB -= freed
 	if m.usedGB < 0 {
 		m.usedGB = 0
 	}
 	used := m.usedGB
-	m.mu.Unlock()
 	slog.Info("VRAM reservation shrunk to actual",
 		"instance", inst.InstanceID, "from_gb", current, "to_gb", targetGB,
 		"freed_gb", freed, "used_gb_now", used)
@@ -2056,7 +2496,7 @@ func (m *InstanceManager) ShrinkReservationFor(inst *Instance, targetGB float64)
 func (m *InstanceManager) ReconcileFromInstances() float64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	expected := 0.0
+	expected := m.qwenRecoveryHeldGB
 	for _, inst := range m.instances {
 		if inst.isRemote() {
 			continue // remote instances never enter the audited local ledger
@@ -2090,8 +2530,11 @@ func (m *InstanceManager) ReconcileFromInstances() float64 {
 func (m *InstanceManager) AuditVRAMConsistency(ctx string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	expected := 0.0
+	expected := m.qwenRecoveryHeldGB
 	holders := 0
+	if m.qwenRecoveryHeldGB > 0 {
+		holders++
+	}
 	for _, inst := range m.instances {
 		if inst.isRemote() {
 			continue // remote instances hold zero audited VRAM on spark
@@ -2170,6 +2613,9 @@ func (m *InstanceManager) EvictForGB(needed float64) error {
 		if inst.isRemote() {
 			continue // remote instances hold zero spark VRAM; evicting frees 0 GB and destroys warm remote state
 		}
+		if inst.residencyProtected() {
+			continue
+		}
 		st := inst.State()
 		active := inst.ActiveJobs()
 		if st != "loaded" || active > 0 {
@@ -2237,11 +2683,12 @@ func (m *InstanceManager) EvictForGB(needed float64) error {
 		idle := now.Sub(c.lastUsed).Seconds()
 		slog.Info("evicting for memory", "instance", c.inst.InstanceID,
 			"memory_gb", c.inst.memoryGB, "idle_seconds", idle, "tier", tier)
-		if err := c.inst.Unload(); err != nil {
+		released, err := c.inst.unloadAccounted()
+		if err != nil {
 			slog.Error("eviction unload failed", "instance", c.inst.InstanceID, "error", err)
 			continue
 		}
-		freed += m.ReleaseMemoryFor(c.inst)
+		freed += released
 		// Update loadedCount for remaining candidates of the same model
 		for i := range ordered {
 			if ordered[i].inst.ModelID == c.inst.ModelID {
@@ -2266,31 +2713,32 @@ func (m *InstanceManager) EvictForGB(needed float64) error {
 // from destroying an expensive model's sunk load between every job. Pass nil
 // to allow all (memory-pressure relief must always be able to evict).
 func (m *InstanceManager) EvictForGBWithQueueInfo(needed float64, queuedJobs map[string]int, allowQueued func(modelID string) bool) (float64, error) {
+	return m.evictForGBWithQueueInfo(needed, queuedJobs, allowQueued, false)
+}
+
+func (m *InstanceManager) evictForGBWithQueueInfo(needed float64, queuedJobs map[string]int, allowQueued func(modelID string) bool, hard bool) (float64, error) {
 	m.mu.RLock()
 	type candidate struct {
-		inst     *Instance
-		lastUsed time.Time
-		queued   int
+		inst      *Instance
+		lastUsed  time.Time
+		queued    int
+		witness   workerSafetyWitness
+		protected bool
 	}
 	var candidates []candidate
 	for _, inst := range m.instances {
 		if inst.isRemote() {
 			continue // remote instances hold zero spark VRAM; evicting frees 0 GB and destroys warm remote state
 		}
-		st := inst.State()
+		inst.mu.Lock()
+		witness := inst.workerWitnessLocked()
+		protected := inst.residencyProtectedLocked()
 		active := inst.ActiveJobs()
-		if st != "loaded" || active > 0 {
+		inst.mu.Unlock()
+		if (!hard && protected) || witness.state != "loaded" || active > 0 || witness.lastActive.IsZero() {
 			continue
 		}
-		la := inst.LastActive()
-		if la.IsZero() {
-			continue
-		}
-		candidates = append(candidates, candidate{
-			inst:     inst,
-			lastUsed: la,
-			queued:   queuedJobs[inst.ModelID],
-		})
+		candidates = append(candidates, candidate{inst: inst, lastUsed: witness.lastActive, queued: queuedJobs[inst.ModelID], witness: witness, protected: protected})
 	}
 	m.mu.RUnlock()
 
@@ -2321,6 +2769,17 @@ func (m *InstanceManager) EvictForGBWithQueueInfo(needed float64, queuedJobs map
 	sortLRU(hasQueue)
 
 	ordered := append(noQueue, hasQueue...)
+	if hard {
+		var unlocked, locked []candidate
+		for _, c := range ordered {
+			if c.protected {
+				locked = append(locked, c)
+			} else {
+				unlocked = append(unlocked, c)
+			}
+		}
+		ordered = append(unlocked, locked...)
+	}
 	freed := 0.0
 	for _, c := range ordered {
 		if freed >= needed {
@@ -2334,12 +2793,19 @@ func (m *InstanceManager) EvictForGBWithQueueInfo(needed float64, queuedJobs map
 		slog.Info("vram watchdog: evicting for memory pressure",
 			"instance", c.inst.InstanceID, "memory_gb", c.inst.memoryGB,
 			"idle_seconds", idle, "group", group)
-		if err := c.inst.Unload(); err != nil {
+		var err error
+		var released float64
+		if hard {
+			released, err = m.unloadHardPressure(c.inst, c.witness)
+		} else {
+			released, err = c.inst.unloadAccounted()
+		}
+		if err != nil {
 			slog.Error("vram watchdog: eviction unload failed",
 				"instance", c.inst.InstanceID, "error", err)
 			continue
 		}
-		freed += m.ReleaseMemoryFor(c.inst)
+		freed += released
 	}
 
 	if freed < needed {
@@ -2380,7 +2846,7 @@ func (m *InstanceManager) EvictIdleNoQueueModels(queuedJobs map[string]int) (int
 		if queuedJobs[inst.ModelID] > 0 {
 			continue
 		}
-		if inst.State() != "loaded" || inst.ActiveJobs() > 0 {
+		if inst.State() != "loaded" || inst.ActiveJobs() > 0 || inst.residencyProtected() {
 			continue
 		}
 		la := inst.LastActive()
@@ -2409,7 +2875,6 @@ func (m *InstanceManager) EvictIdleNoQueueModels(queuedJobs map[string]int) (int
 			slog.Error("queue-priority eviction failed", "instance", c.inst.InstanceID, "error", err)
 			continue
 		}
-		m.ReleaseMemoryFor(c.inst)
 		evicted++
 	}
 	return evicted, nil
@@ -2539,6 +3004,9 @@ func (m *InstanceManager) EvictForReservation(needed float64, keepAliveSecs map[
 		if inst.isRemote() {
 			continue // remote instances hold zero spark VRAM; evicting frees 0 GB and destroys warm remote state
 		}
+		if inst.residencyProtected() {
+			continue
+		}
 		st := inst.State()
 		active := inst.ActiveJobs()
 		if st != "loaded" || active > 0 {
@@ -2615,11 +3083,12 @@ func (m *InstanceManager) EvictForReservation(needed float64, keepAliveSecs map[
 		}
 		slog.Info("evicting for reservation", "instance", c.inst.InstanceID,
 			"memory_gb", c.inst.memoryGB, "idle_seconds", idle, "phase", phase)
-		if err := c.inst.Unload(); err != nil {
+		released, err := c.inst.unloadAccounted()
+		if err != nil {
 			slog.Error("reservation eviction failed", "instance", c.inst.InstanceID, "error", err)
 			continue
 		}
-		freed += m.ReleaseMemoryFor(c.inst)
+		freed += released
 	}
 
 	if freed < needed {
@@ -2632,7 +3101,8 @@ func (m *InstanceManager) EvictForReservation(needed float64, keepAliveSecs map[
 // Queries nvidia-smi for actual per-process VRAM usage.
 func (m *InstanceManager) Snapshot() map[string]any {
 	// Get real VRAM per PID (outside lock since it shells out)
-	pidVRAM := GetPerProcessVRAM()
+	witnesses := m.captureQwenGPUWitnesses()
+	observation := observePerProcessVRAM()
 
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -2698,6 +3168,7 @@ func (m *InstanceManager) Snapshot() map[string]any {
 			"state":       stateStr,
 			"memory_gb":   totalMem,
 			"active_jobs": totalActive,
+			"residency":   m.residencyStatusLocked(modelID),
 		}
 
 		// Earliest residency start among currently-loaded instances, as float
@@ -2769,10 +3240,23 @@ func (m *InstanceManager) Snapshot() map[string]any {
 				ie["condemned"] = true
 			}
 			inst.mu.Lock()
-			if inst.cmd != nil && inst.cmd.Process != nil {
+			if isQwenProfileModel(inst.ModelID) {
+				s := qwenCheckGPUWitnessLocked(inst, inst.qwenMemoryLocked(observation, false), []qwenGPUWitnesses{witnesses})
+				if s.pid > 0 {
+					ie["pid"] = s.pid
+				}
+				ie["vram_telemetry_known"] = s.vramKnown
+				ie["vram_accounted_gb"] = qwenBookedFloor(s, inst.vramHeld, inst.memoryGB)
+				if s.vramKnown {
+					ie["vram_gb"] = s.vramGB
+					totalVRAMActual += s.vramGB
+				} else if s.vramGB > 0 {
+					ie["vram_lower_bound_gb"] = s.vramGB
+				}
+			} else if inst.cmd != nil && inst.cmd.Process != nil {
 				pid := inst.cmd.Process.Pid
 				ie["pid"] = pid
-				bytes := treeVRAMBytes(pid, pidVRAM)
+				bytes := treeVRAMBytes(pid, observation.bytesByPID)
 				if bytes > 0 {
 					vramGB := float64(bytes) / (1024 * 1024 * 1024)
 					ie["vram_gb"] = vramGB
@@ -2819,6 +3303,11 @@ func (m *InstanceManager) Snapshot() map[string]any {
 				if vram, ok := instList[0]["vram_gb"]; ok {
 					entry["vram_gb"] = vram
 				}
+				for _, key := range []string{"vram_telemetry_known", "vram_accounted_gb", "vram_lower_bound_gb"} {
+					if value, ok := instList[0][key]; ok {
+						entry[key] = value
+					}
+				}
 			}
 		}
 		if totalVRAMActual > 0 {
@@ -2834,7 +3323,7 @@ func (m *InstanceManager) Snapshot() map[string]any {
 	}
 
 	// Sum actual VRAM from nvidia-smi across all our subprocesses
-	totalActualVRAM := m.actualVRAMFromPidMap(pidVRAM)
+	totalActualVRAM, pressureVRAM, partialVRAM := m.vramObservationsLocked(observation, witnesses)
 
 	// Reservations
 	var reservations []map[string]any
@@ -2848,13 +3337,16 @@ func (m *InstanceManager) Snapshot() map[string]any {
 	}
 
 	snap := map[string]any{
-		"vram_budget_gb":    m.budgetGB,
-		"vram_allocated_gb": m.usedGB,
-		"vram_actual_gb":    totalActualVRAM,
-		"vram_reserved_gb":  m.reservedGB,
-		"vram_free_gb":      m.budgetGB - m.usedGB - m.reservedGB,
-		"models":            models,
-		"reservations":      reservations,
+		"vram_budget_gb":         m.budgetGB,
+		"vram_allocated_gb":      m.usedGB,
+		"vram_actual_gb":         totalActualVRAM,
+		"vram_actual_partial":    partialVRAM,
+		"vram_pressure_floor_gb": pressureVRAM,
+		"qwen_recovery_held_gb":  m.qwenRecoveryHeldGB,
+		"vram_reserved_gb":       m.reservedGB,
+		"vram_free_gb":           m.budgetGB - m.usedGB - m.reservedGB,
+		"models":                 models,
+		"reservations":           reservations,
 	}
 	return snap
 }
@@ -2883,6 +3375,13 @@ func (m *InstanceManager) newInstance(modelID, instanceID string, cfg ModelConfi
 func (m *InstanceManager) ApplyModelConfig(modelID string, cfg ModelConfig) {
 	for _, inst := range m.GetModelInstances(modelID) {
 		inst.mu.Lock()
+		if isQwenProfileModel(modelID) && (inst.cmd != nil || inst.vramHeld) && inst.qwenLaunchChangedLocked(cfg) {
+			// Keep the actual launch inputs on the live old instance.
+			// Explicit ReloadModel creates the replacement; never
+			// relabel an existing process with newly edited settings.
+			inst.mu.Unlock()
+			continue
+		}
 		inst.MaxConcurrent = cfg.MaxConcurrent
 		inst.workerCmd = cloneStrings(cfg.WorkerCmd)
 		inst.adapterParams = cloneAdapterParams(cfg.AdapterParams)
@@ -2891,6 +3390,22 @@ func (m *InstanceManager) ApplyModelConfig(modelID string, cfg ModelConfig) {
 		}
 		inst.mu.Unlock()
 	}
+}
+
+// Retired Qwen instances remain in the audited instance map until teardown
+// confirms their reservation has been released. They are not dispatchable.
+func (m *InstanceManager) forgetCleanQwenRetirement(inst *Instance) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	inst.mu.Lock()
+	defer inst.mu.Unlock()
+	if m.instances[inst.InstanceID] != inst || inst.qwenRegistration != qwenRetired ||
+		inst.vramHeld || inst.cmd != nil || inst.state != "stopped" {
+		return false
+	}
+	delete(m.instances, inst.InstanceID)
+	delete(m.condemned, inst.InstanceID)
+	return true
 }
 
 // retireInstanceLocked decides the instance's fate and updates the manager
@@ -2906,6 +3421,7 @@ func (m *InstanceManager) retireInstanceLocked(modelID, instanceID string, resul
 		return nil
 	}
 
+	revokeQwenRegistration(inst)
 	ids := m.byModel[modelID]
 	for i, id := range ids {
 		if id == instanceID {
@@ -2916,6 +3432,15 @@ func (m *InstanceManager) retireInstanceLocked(modelID, instanceID string, resul
 
 	state := inst.State()
 	active := inst.ActiveJobs()
+
+	if isQwenProfileModel(inst.ModelID) && (state == "stopped" || state == "unloaded" || state == "error" || (state == "loaded" && active == 0)) {
+		m.condemned[instanceID] = true
+		result["condemned"] = result["condemned"].(int) + 1
+		return func() {
+			inst.Kill()
+			m.forgetCleanQwenRetirement(inst)
+		}
+	}
 
 	if state == "stopped" || state == "unloaded" || state == "error" {
 		if state == "unloaded" {
@@ -2933,15 +3458,13 @@ func (m *InstanceManager) retireInstanceLocked(modelID, instanceID string, resul
 
 	if state == "loaded" && active == 0 {
 		slog.Info("evicting idle instance", "instance", instanceID, "reason", "reload_or_scale_down")
-		m.usedGB -= inst.memoryGB
-		if m.usedGB < 0 {
-			m.usedGB = 0
-		}
 		teardown := func() {
 			if err := inst.Unload(); err != nil {
 				slog.Error("instance unload failed", "instance", instanceID, "error", err)
 			}
-			inst.Kill()
+			if inst.State() != "stopped" {
+				inst.Kill()
+			}
 		}
 		delete(m.instances, instanceID)
 		result["removed"] = result["removed"].(int) + 1
@@ -2976,12 +3499,21 @@ func (m *InstanceManager) localInstanceIDsLocked(modelID string) []string {
 // Scale down: removes idle instances immediately, condemns active ones.
 // Remote placement instances are untouched.
 func (m *InstanceManager) ScaleModel(modelID string, newCount int, cfg ModelConfig) map[string]any {
+	m.residencyLifecycleMu.Lock()
+	defer m.residencyLifecycleMu.Unlock()
+	return m.scaleModel(modelID, newCount, cfg)
+}
+func (m *InstanceManager) scaleModel(modelID string, newCount int, cfg ModelConfig) map[string]any {
 	m.mu.Lock()
 	currentIDs := m.localInstanceIDsLocked(modelID)
 	m.mu.Unlock()
 
 	currentCount := len(currentIDs)
 	result := map[string]any{"added": 0, "removed": 0, "condemned": 0}
+	if newCount < currentCount && m.hasResidencyLock(modelID) {
+		result["residency_locked"] = true
+		return result
+	}
 
 	if newCount == currentCount {
 		return addMissingRemotePlacements(result, m, modelID, cfg)
@@ -3037,6 +3569,11 @@ func addMissingRemotePlacements(result map[string]any, m *InstanceManager, model
 // are left in place, but any MISSING remote placement (e.g. destroyed by an
 // earlier hard-kill) is re-registered so a reload heals the dispatch set.
 func (m *InstanceManager) ReloadModel(modelID string, targetCount int, cfg ModelConfig) map[string]any {
+	m.residencyLifecycleMu.Lock()
+	defer m.residencyLifecycleMu.Unlock()
+	if m.hasResidencyLock(modelID) {
+		return map[string]any{"added": 0, "removed": 0, "condemned": 0, "residency_locked": true}
+	}
 	if targetCount < 0 {
 		targetCount = 0
 	}
@@ -3077,9 +3614,24 @@ func (m *InstanceManager) ReloadModel(modelID string, targetCount int, cfg Model
 // HardKillModel forcefully terminates all worker processes for one model.
 // If recreate is true, fresh stopped instances are registered afterward using cfg.
 func (m *InstanceManager) HardKillModel(modelID string, recreate bool, cfg *ModelConfig) map[string]any {
+	m.residencyLifecycleMu.Lock()
+	defer m.residencyLifecycleMu.Unlock()
+	if m.hasResidencyLock(modelID) {
+		return map[string]any{"killed": 0, "recreated": 0, "residency_locked": true}
+	}
 	m.mu.Lock()
 	currentIDs := make([]string, len(m.byModel[modelID]))
 	copy(currentIDs, m.byModel[modelID])
+	if isQwenProfileModel(modelID) {
+		for id, inst := range m.instances {
+			if inst.ModelID == modelID && !slices.Contains(currentIDs, id) {
+				currentIDs = append(currentIDs, id)
+			}
+		}
+	}
+	for _, id := range currentIDs {
+		revokeQwenRegistration(m.instances[id])
+	}
 	m.byModel[modelID] = []string{}
 	m.mu.Unlock()
 
@@ -3088,18 +3640,23 @@ func (m *InstanceManager) HardKillModel(modelID string, recreate bool, cfg *Mode
 	for _, iid := range currentIDs {
 		m.mu.Lock()
 		inst := m.instances[iid]
-		delete(m.instances, iid)
-		delete(m.condemned, iid)
+		if inst != nil && isQwenProfileModel(inst.ModelID) {
+			m.condemned[iid] = true
+		} else {
+			delete(m.instances, iid)
+			delete(m.condemned, iid)
+		}
 		m.mu.Unlock()
 		if inst == nil {
 			continue
 		}
 
 		state := inst.State()
-		if state == "loaded" || state == "loading" || state == "unloading" {
-			m.ReleaseMemoryFor(inst)
-		}
 		inst.Kill()
+		if isQwenProfileModel(inst.ModelID) && !m.forgetCleanQwenRetirement(inst) {
+			result["retired_residency_held"] = true
+			continue
+		}
 		result["killed"] = result["killed"].(int) + 1
 		slog.Warn("instance hard killed", "model", modelID, "instance", iid, "state", state)
 	}
@@ -3108,7 +3665,7 @@ func (m *InstanceManager) HardKillModel(modelID string, recreate bool, cfg *Mode
 		m.EnsureModel(modelID)
 		recreated := 0
 		if m.config.HasLocalPlacement(*cfg) && cfg.MaxInstances != nil && *cfg.MaxInstances > 0 {
-			scaleResult := m.ScaleModel(modelID, *cfg.MaxInstances, *cfg)
+			scaleResult := m.scaleModel(modelID, *cfg.MaxInstances, *cfg)
 			recreated += scaleResult["added"].(int)
 		}
 		// Remote placements were destroyed above too. They are only ever
@@ -3181,11 +3738,13 @@ func (m *InstanceManager) ReleaseAndCheck(inst *Instance) bool {
 
 func (m *InstanceManager) evictCondemned(inst *Instance) {
 	m.mu.Lock()
-	if !m.condemned[inst.InstanceID] || inst.ActiveJobs() > 0 {
+	if !m.condemned[inst.InstanceID] || m.instances[inst.InstanceID] != inst || inst.ActiveJobs() > 0 {
 		m.mu.Unlock()
 		return
 	}
-	delete(m.condemned, inst.InstanceID)
+	if !isQwenProfileModel(inst.ModelID) {
+		delete(m.condemned, inst.InstanceID)
+	}
 	m.mu.Unlock()
 
 	slog.Info("evicting condemned instance", "instance", inst.InstanceID)
@@ -3193,14 +3752,17 @@ func (m *InstanceManager) evictCondemned(inst *Instance) {
 		if err := inst.Unload(); err != nil {
 			slog.Error("condemned unload failed", "instance", inst.InstanceID, "error", err)
 		}
-		m.ReleaseMemoryFor(inst)
 	}
 
 	// Scale-down: remove entirely
 	inst.Kill()
-	m.mu.Lock()
-	delete(m.instances, inst.InstanceID)
-	m.mu.Unlock()
+	if isQwenProfileModel(inst.ModelID) {
+		m.forgetCleanQwenRetirement(inst)
+	} else {
+		m.mu.Lock()
+		delete(m.instances, inst.InstanceID)
+		m.mu.Unlock()
+	}
 	slog.Info("condemned instance removed", "instance", inst.InstanceID)
 }
 
@@ -3258,6 +3820,6 @@ func (m *InstanceManager) KillAll() {
 	}
 	m.mu.RUnlock()
 	for _, inst := range insts {
-		inst.Kill()
+		inst.killOnServiceShutdown()
 	}
 }

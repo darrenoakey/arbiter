@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -335,10 +336,16 @@ func (s *Scheduler) markInFlight(jobID string, inst *Instance, pressure float64,
 		s.inFlightMu.Unlock()
 		return false
 	}
+	inst.mu.Lock()
+	if inst.state == "unloading" {
+		inst.mu.Unlock()
+		s.inFlightMu.Unlock()
+		return false
+	}
 	s.inFlight[jobID] = inFlightJob{inst: inst, pressure: pressure, relaxed: relaxed}
-	s.inFlightMu.Unlock()
-
 	atomic.AddInt32(&inst.activeJobs, 1)
+	inst.mu.Unlock()
+	s.inFlightMu.Unlock()
 	s.pressureMu.Lock()
 	s.currentPressure += pressure
 	s.pressureMu.Unlock()
@@ -1223,7 +1230,7 @@ func (s *Scheduler) waitForInProgressLoad(inst *Instance) error {
 		s2 := inst.State()
 		if s2 == "loaded" {
 			slog.Info("ensureLoaded.in_progress_load_completed", "instance", inst.InstanceID)
-			return nil
+			return inst.qwenExecutionAdmission()
 		}
 		// A terminal state only means failure once the load owner has released
 		// its claim. Otherwise we may be observing the brief window between the
@@ -1255,9 +1262,12 @@ func (s *Scheduler) waitForInProgressLoad(inst *Instance) error {
 // spawn a subprocess / double-reserve VRAM; then try reserve, evict idle if
 // needed, retry. The loser of the claim waits for the winner's load.
 func (s *Scheduler) ensureLoaded(inst *Instance) error {
+	if err := inst.qwenExecutionAdmission(); err != nil {
+		return err
+	}
 	state := inst.State()
 	if state == "loaded" {
-		return nil
+		return inst.qwenExecutionAdmission()
 	}
 	if state == "loading" || state == "starting" {
 		return s.waitForInProgressLoad(inst)
@@ -1273,6 +1283,16 @@ func (s *Scheduler) ensureLoaded(inst *Instance) error {
 		return s.waitForInProgressLoad(inst)
 	}
 	defer inst.loadInFlight.Store(false)
+	// A stale stopped/error snapshot may have been followed by another
+	// successful load before we won this CAS. Never reload a now-resident
+	// worker (especially one that has just been locked).
+	state = inst.State()
+	if state == "loaded" {
+		return inst.qwenExecutionAdmission()
+	}
+	if state != "stopped" && state != "unloaded" && state != "error" {
+		return fmt.Errorf("instance %s no longer eligible for a new load (state=%s)", inst.InstanceID, state)
+	}
 	// Fresh attempt: clear any stale VRAM-insufficiency marker from a prior load.
 	inst.lastLoadInsufficientMem.Store(false)
 
@@ -1284,7 +1304,13 @@ func (s *Scheduler) ensureLoaded(inst *Instance) error {
 			"needed_gb", needed, "free_gb", freeGB, "state", state)
 
 		if state == "error" {
-			s.mgr.ReleaseMemoryFor(inst)
+			if isQwenProfileModel(inst.ModelID) {
+				if err := inst.qwenExecutionAdmission(); err != nil {
+					return err
+				}
+			} else {
+				s.mgr.ReleaseMemoryFor(inst)
+			}
 		}
 
 		// Try reserve
@@ -1318,7 +1344,7 @@ func (s *Scheduler) ensureLoaded(inst *Instance) error {
 					if inst2.isRemote() {
 						continue // remote holds zero spark VRAM; draining it frees nothing
 					}
-					if !s.canEvictForSwap(candidateModelID, inst.ModelID) {
+					if inst2.residencyProtected() || !s.canEvictForSwap(candidateModelID, inst.ModelID) {
 						continue
 					}
 					slog.Info("ensureLoaded: draining idle worse-scoring model",
@@ -1332,7 +1358,6 @@ func (s *Scheduler) ensureLoaded(inst *Instance) error {
 							"instance", inst2.InstanceID, "error", err)
 						continue
 					}
-					s.mgr.ReleaseMemoryFor(inst2)
 					s.logger.Log("model.evict_done", map[string]any{
 						"model_id":    candidateModelID,
 						"instance_id": inst2.InstanceID,
@@ -1395,7 +1420,10 @@ func (s *Scheduler) ensureLoaded(inst *Instance) error {
 		// returns an INFRA error; ensureLoaded surfaces it and the dispatch path
 		// fails the load over to the next placement.
 		if err := inst.backend.Load("cuda"); err != nil {
-			s.mgr.ReleaseMemoryFor(inst)
+			var held qwenResidencyStillHeldError
+			if !errors.As(err, &held) {
+				s.mgr.ReleaseMemoryFor(inst)
+			}
 			slog.Error("ensureLoaded: load failed", "instance", inst.InstanceID, "error", err)
 			s.logger.Log("model.load_error", map[string]any{
 				"model_id":    inst.ModelID,
@@ -1532,37 +1560,22 @@ func (s *Scheduler) dispatchJobToInstance(job *Job, inst *Instance, pressure flo
 		return
 	}
 
-	// Kill the worker if inference exceeds max_runtime_seconds.
-	// This unblocks the goroutine (subprocess death → readLoop broadcasts → sendAndReceive returns).
-	// The DB-level watchdog (RunJobWatchdog) is a secondary check; this is the real fix.
-	//
-	// NEVER for a remote instance: killing a slow-but-alive ollama request
-	// wedges that model's runner (every later /api/chat hangs). Remote failover
-	// is driven by CONFIRMED absence (dial errors / Phase-3 liveness poll firing
-	// Cancel), never by a runtime timeout. A slow remote call is allowed to
-	// drain on its detached context.
+	// The timeout belongs to the exact local pending request, not the
+	// mutable Instance shell or a reusable job ID. The local adapter
+	// installs it at pending registration and rechecks the same channel.
 	jobCfg, _ := s.config.GetModel(job.ModelID)
-	if runtimeSec := jobCfg.MaxRuntimeSec; runtimeSec > 0 && !inst.isRemote() {
-		killTimer := time.AfterFunc(time.Duration(runtimeSec)*time.Second, func() {
-			slog.Warn("inference timeout — killing worker",
-				"job", job.ID, "model", job.ModelID,
-				"instance", inst.InstanceID, "max_runtime_seconds", runtimeSec)
-			s.logger.Log("job.timeout", map[string]any{
-				"job_id":              job.ID,
-				"model_id":            job.ModelID,
-				"instance_id":         inst.InstanceID,
-				"max_runtime_seconds": runtimeSec,
-			})
-			inst.Kill()
-		})
-		defer killTimer.Stop()
-	}
-
 	start := time.Now()
-	// Route through the backend seam. Local instances delegate to inst.InferRaw
-	// (byte-identical); remote instances run the chat over HTTP on a DETACHED
-	// context and return the result in the local llm-worker's shape.
-	resp, err := inst.backend.InferRaw(job.ID, job.JobType, job.Payload, jobDir)
+	var resp *WorkerResponse
+	var err error
+	if local, ok := inst.backend.(*LocalProcBackend); ok && jobCfg.MaxRuntimeSec > 0 {
+		runtimeSec := jobCfg.MaxRuntimeSec
+		resp, err = local.inst.inferRawTimed(job.ID, job.JobType, job.Payload, jobDir, time.Duration(runtimeSec)*time.Second, func() {
+			slog.Warn("inference timeout — killed current worker", "job", job.ID, "instance", inst.InstanceID)
+			s.logger.Log("job.timeout", map[string]any{"job_id": job.ID, "model_id": job.ModelID, "instance_id": inst.InstanceID, "max_runtime_seconds": runtimeSec})
+		})
+	} else {
+		resp, err = inst.backend.InferRaw(job.ID, job.JobType, job.Payload, jobDir)
+	}
 	elapsed := time.Since(start).Seconds()
 	// The worker has returned, or the call failed closed. It is idle and
 	// waiting for the next command. Drop the slot before any share or DB
@@ -1578,12 +1591,13 @@ func (s *Scheduler) dispatchJobToInstance(job *Job, inst *Instance, pressure flo
 	// box answers. IDEMPOTENCY: a late upstream response can't resurrect the job
 	// because UpdateState refuses terminal→active and only one dispatch owns the
 	// slot.
-	if err != nil && s.tryFailover(job, inst, err) {
+	noNativeRetry := isQwenProfileModel(job.ModelID) && (errors.Is(err, errNativeQwenCommandPoisoned) || errors.Is(err, errNativeQwenOversize))
+	if err != nil && !noNativeRetry && s.tryFailover(job, inst, err) {
 		s.cleanupJobInbox(job)
 		return
 	}
 
-	if s.shouldRequeueForShutdown(err, resp) {
+	if !noNativeRetry && s.shouldRequeueForShutdown(err, resp) {
 		s.updateJobState(job.ID, "queued", WithClearStartedAt())
 		s.logger.Log("job.requeued", map[string]any{
 			"job_id":            job.ID,
@@ -1608,7 +1622,7 @@ func (s *Scheduler) dispatchJobToInstance(job *Job, inst *Instance, pressure flo
 			"inference_seconds": elapsed,
 		})
 		slog.Error("job failed", "job", job.ID, "error", err)
-		if !isClientError(errMsg) {
+		if !errors.Is(err, errNativeQwenOversize) && !isClientError(errMsg) {
 			s.RecordFailure(job.ModelID)
 		}
 		s.cleanupJobInbox(job)
@@ -1724,6 +1738,12 @@ func (s *Scheduler) dispatchStreamHandoff(job *Job, inst *Instance) {
 
 	h := s.waitForStreamHandoff(job.ID, handoffWait)
 	if h == nil {
+		if requiresNativeQwenStream(job.ModelID) {
+			if current, err := s.store.GetJob(job.ID); err == nil && current != nil &&
+				(current.State == "cancelled" || current.State == "failed" || current.State == "completed") {
+				return
+			}
+		}
 		errMsg := "stream handler did not register handoff"
 		s.updateJobState(job.ID, "failed", WithError(errMsg), WithFinishedAt(nowTS()))
 		s.logger.Log("job.failed", map[string]any{
@@ -1743,12 +1763,22 @@ func (s *Scheduler) dispatchStreamHandoff(job *Job, inst *Instance) {
 	case err := <-h.doneCh:
 		elapsed := time.Since(start).Seconds()
 		if err != nil {
+			if requiresNativeQwenStream(job.ModelID) {
+				if errors.Is(err, errNativeQwenAbandoned) || errors.Is(err, context.Canceled) {
+					s.updateJobState(job.ID, "cancelled", WithFinishedAt(nowTS()))
+					return
+				}
+				if errors.Is(err, errNativeQwenQueueTimeout) {
+					s.updateJobState(job.ID, "failed", WithError("queued >15min waiting for slot"), WithFinishedAt(nowTS()))
+					return
+				}
+			}
 			// Transparent failover for a REMOTE buffered stream: if the remote
 			// call hit CONFIRMED absence, the handler had NOT written any client
 			// bytes yet (buffer-on-remote/replay-from-spark), so requeuing to the
 			// next box is invisible to the client. tryFailover requeues with
 			// excluded_hosts; the new dispatch creates a fresh stream handoff.
-			if s.tryFailover(job, inst, err) {
+			if !requiresNativeQwenStream(job.ModelID) && s.tryFailover(job, inst, err) {
 				return
 			}
 			errMsg := fmt.Sprintf("stream error: %s", err)
@@ -2417,7 +2447,7 @@ func (s *Scheduler) RunKeepalive(ctx context.Context) {
 				if st == "loading" || st == "unloading" {
 					continue // NEVER touch loading/unloading instances
 				}
-				if st != "loaded" {
+				if st != "loaded" || inst.residencyProtected() {
 					continue
 				}
 				la := inst.LastActive()
@@ -2432,7 +2462,6 @@ func (s *Scheduler) RunKeepalive(ctx context.Context) {
 						slog.Error("keepalive unload failed", "instance", inst.InstanceID, "error", err)
 						continue
 					}
-					s.mgr.ReleaseMemoryFor(inst)
 					s.logger.Log("model.evict_done", map[string]any{
 						"model_id":    inst.ModelID,
 						"instance_id": inst.InstanceID,
@@ -2518,15 +2547,17 @@ func (s *Scheduler) RunModelHealthWatchdog(ctx context.Context) {
 
 		for modelID, modelCfg := range s.config.CloneModels() {
 			for _, inst := range s.mgr.GetModelInstances(modelID) {
-				state := inst.State()
+				witness := inst.workerWitness()
+				state := witness.state
 
 				// Check 1: Instance in "error" state with no active jobs — kill and
 				// reset to stopped so next ensureLoaded starts fresh.
 				if state == "error" && inst.ActiveJobs() == 0 {
 					slog.Warn("health watchdog: resetting errored instance",
 						"instance", inst.InstanceID, "model", modelID)
-					inst.Kill()
-					s.mgr.ReleaseMemoryFor(inst)
+					if !inst.killObserved(witness, safetyHealthError, nil, func() bool { return inst.state == "error" && inst.ActiveJobs() == 0 && !inst.loadInFlight.Load() }) {
+						continue
+					}
 					s.logger.Log("model.health_reset", map[string]any{
 						"model_id":    modelID,
 						"instance_id": inst.InstanceID,
@@ -2564,15 +2595,18 @@ func (s *Scheduler) RunModelHealthWatchdog(ctx context.Context) {
 					if sizeBased > maxLoadSec {
 						maxLoadSec = sizeBased
 					}
-					la := inst.LastActive()
+					la := witness.lastActive
 					if !la.IsZero() && time.Since(la).Seconds() > maxLoadSec {
 						slog.Warn("health watchdog: loading stuck, killing instance",
 							"instance", inst.InstanceID, "model", modelID,
 							"loading_seconds", time.Since(la).Seconds(),
 							"max_load_sec", maxLoadSec,
 							"memory_gb", modelCfg.MemoryGB)
-						inst.Kill()
-						s.mgr.ReleaseMemoryFor(inst)
+						if !inst.killObserved(witness, safetyHealthLoading, nil, func() bool {
+							return inst.state == "loading" && inst.lastActive.Equal(la) && time.Since(inst.lastActive).Seconds() > maxLoadSec
+						}) {
+							continue
+						}
 						s.logger.Log("model.health_reset", map[string]any{
 							"model_id":     modelID,
 							"instance_id":  inst.InstanceID,
@@ -2668,6 +2702,16 @@ func (s *Scheduler) RunVRAMWatchdog(ctx context.Context) {
 		// nil allowQueued: memory-pressure relief must always be able to evict —
 		// the swap-patience guard only applies to model-for-model swaps.
 		freed, err := s.mgr.EvictForGBWithQueueInfo(overage, queuedJobs, nil)
+		// The ordinary 2GB headroom policy is not a safety override. Only
+		// measured actual usage still above the hard budget, after routine
+		// relief, permits breaking a residency lock.
+		if err != nil && actual > budget {
+			if hardOverage := s.mgr.ActualVRAMGB() - budget; hardOverage > 0 {
+				hardFreed, hardErr := s.mgr.evictForGBWithQueueInfo(hardOverage, queuedJobs, nil, true)
+				freed += hardFreed
+				err = hardErr
+			}
+		}
 		if err != nil {
 			slog.Warn("vram watchdog: could not free enough memory",
 				"needed_gb", overage, "freed_gb", freed, "error", err)

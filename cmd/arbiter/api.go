@@ -194,6 +194,9 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/models", a.registerModel)
 	mux.HandleFunc("GET /v1/models", a.listModels)
 	mux.HandleFunc("GET /v1/models/{model_id}", a.getModel)
+	mux.HandleFunc("PUT /v1/admin/models/{model_id}/residency", a.residency)
+	mux.HandleFunc("GET /v1/admin/models/{model_id}/residency", a.residency)
+	mux.HandleFunc("DELETE /v1/admin/models/{model_id}/residency", a.residency)
 	mux.HandleFunc("PATCH /v1/models/{model_id}", a.updateModel)
 	mux.HandleFunc("DELETE /v1/models/{model_id}", a.removeModel)
 	mux.HandleFunc("POST /v1/models/{model_id}/reload", a.reloadModel)
@@ -1460,6 +1463,12 @@ func verifyModelRuntime(rootConfig *Config, manager *InstanceManager, modelID st
 		valid := instance.MaxConcurrent == config.MaxConcurrent &&
 			maps.Equal(instance.adapterParams, config.AdapterParams) &&
 			slices.Equal(instance.workerCmd, config.WorkerCmd)
+		if valid && isQwenProfileModel(modelID) {
+			valid = instance.memoryGB == config.MemoryGB && instance.qwenRegistration == qwenRegistered
+			if valid && instance.cmd != nil {
+				valid = instance.qwenWorkerCurrentLocked() == nil
+			}
+		}
 		instance.mu.Unlock()
 		if !valid {
 			return fmt.Errorf("runtime config verification failed for instance %q", instance.InstanceID)
@@ -1577,6 +1586,8 @@ func (a *API) getModel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) updateModel(w http.ResponseWriter, r *http.Request) {
+	a.configMutationMu.Lock()
+	defer a.configMutationMu.Unlock()
 	modelID, ok := a.resolveConfiguredModelID(r.PathValue("model_id"))
 	if !ok {
 		writeError(w, 404, fmt.Sprintf("model not configured: %s", r.PathValue("model_id")))
@@ -1603,6 +1614,14 @@ func (a *API) updateModel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	updated := applyModelConfigRequest(current, req)
+	if !req.ReloadWorkers && a.mgr.qwenRequiresReload(modelID, current, updated) {
+		writeError(w, 400, "Qwen4 launch settings require reload_workers=true while a worker is alive")
+		return
+	}
+	if a.mgr.hasResidencyLock(modelID) && (req.ReloadWorkers || *updated.MaxInstances < *current.MaxInstances || !slices.Equal(current.Placements, updated.Placements)) {
+		writeError(w, 409, errResidencyLocked.Error())
+		return
+	}
 	if err := validateModelConfigNumbers(modelID, updated, a.config.VRAMBudgetGB); err != nil {
 		writeError(w, 400, err.Error())
 		return
@@ -1693,9 +1712,15 @@ func (a *API) updateModel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) reloadModel(w http.ResponseWriter, r *http.Request) {
+	a.configMutationMu.Lock()
+	defer a.configMutationMu.Unlock()
 	modelID, ok := a.resolveConfiguredModelID(r.PathValue("model_id"))
 	if !ok {
 		writeError(w, 404, fmt.Sprintf("model not configured: %s", r.PathValue("model_id")))
+		return
+	}
+	if a.mgr.hasResidencyLock(modelID) {
+		writeError(w, 409, errResidencyLocked.Error())
 		return
 	}
 	cfg, _ := a.config.GetModel(modelID)
@@ -1753,9 +1778,15 @@ func (a *API) clearModelQueue(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) hardKillModelWorkers(w http.ResponseWriter, r *http.Request) {
+	a.configMutationMu.Lock()
+	defer a.configMutationMu.Unlock()
 	modelID, ok := a.resolveConfiguredModelID(r.PathValue("model_id"))
 	if !ok {
 		writeError(w, 404, fmt.Sprintf("model not configured: %s", r.PathValue("model_id")))
+		return
+	}
+	if a.mgr.hasResidencyLock(modelID) {
+		writeError(w, 409, errResidencyLocked.Error())
 		return
 	}
 	cfg, _ := a.config.GetModel(modelID)
@@ -1856,6 +1887,10 @@ func (a *API) removeModel(w http.ResponseWriter, r *http.Request) {
 	modelID, ok := a.resolveConfiguredModelID(r.PathValue("model_id"))
 	if !ok {
 		writeError(w, 404, fmt.Sprintf("model not configured: %s", r.PathValue("model_id")))
+		return
+	}
+	if a.mgr.hasResidencyLock(modelID) {
+		writeError(w, 409, errResidencyLocked.Error())
 		return
 	}
 	cfg, _ := a.config.GetModel(modelID)
@@ -2205,6 +2240,10 @@ func (a *API) deregisterLLM(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 404, fmt.Sprintf("LLM not registered: %s", name))
 		return
 	}
+	if a.mgr.hasResidencyLock(modelID) {
+		writeError(w, 409, errResidencyLocked.Error())
+		return
+	}
 	force := r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
 	dependentAliases := a.aliasesTargeting(modelID)
 	if len(dependentAliases) > 0 && !force {
@@ -2230,7 +2269,22 @@ func (a *API) chatCompletion(w http.ResponseWriter, r *http.Request) {
 		Model  string `json:"model"`
 		Stream bool   `json:"stream"`
 	}
-	body, _ := io.ReadAll(r.Body)
+	// Model selection is inside arbitrary-order JSON; bound the shared chat
+	// ingress before parsing, matching the existing inline job body ceiling.
+	const maxChatBodyBytes = 100 << 20
+	if r.ContentLength > maxChatBodyBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "chat request exceeds supported size")
+		return
+	}
+	body, readErr := io.ReadAll(io.LimitReader(r.Body, maxChatBodyBytes+1))
+	if len(body) > maxChatBodyBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "chat request exceeds supported size")
+		return
+	}
+	if readErr != nil {
+		writeError(w, 400, "invalid request body")
+		return
+	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		writeError(w, 400, "invalid request body")
 		return
@@ -2248,7 +2302,18 @@ func (a *API) chatCompletion(w http.ResponseWriter, r *http.Request) {
 	// Pop non-standard top-level who/why provenance BEFORE canonicalization:
 	// cache/dedup keys stay provenance-independent and workers never see the
 	// extra fields. The source is recorded on the created job instead.
-	source, body, err := extractChatBodySource(body)
+	nativeQwen := req.Stream && requiresNativeQwenStream(modelID)
+	if isQwenProfileModel(modelID) && len(body) > maxNativeQwenRequestBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, errNativeQwenOversize.Error())
+		return
+	}
+	var source *JobSource
+	var err error
+	if nativeQwen {
+		source, body, err = extractNativeQwenSource(body)
+	} else {
+		source, body, err = extractChatBodySource(body)
+	}
 	if err != nil {
 		writeError(w, 400, err.Error())
 		return
@@ -2263,16 +2328,30 @@ func (a *API) chatCompletion(w http.ResponseWriter, r *http.Request) {
 	// Canonicalize the body to the bare canonical model name before cache lookup
 	// and before any worker sees it. This makes alias and concrete-name requests
 	// share cache and dedup keys.
-	canonicalBody, err := canonicalizeChatBody(body, modelID)
+	var canonicalBody []byte
+	if nativeQwen {
+		canonicalBody, err = canonicalizeNativeQwenBody(body, modelID)
+	} else {
+		canonicalBody, err = canonicalizeChatBody(body, modelID)
+	}
 	if err != nil {
 		writeError(w, 400, "invalid request body")
 		return
 	}
 	// Role-level generation policy (thinking, effort, ...) for alias requests,
 	// applied before the cache key so the key reflects what actually runs.
-	canonicalBody, err = a.enforceAliasChatParams(canonicalBody, aliasUsed, modelID)
+	if nativeQwen {
+		canonicalBody, err = a.enforceNativeQwenAliasParams(canonicalBody, aliasUsed, modelID)
+	} else {
+		canonicalBody, err = a.enforceAliasChatParams(canonicalBody, aliasUsed, modelID)
+	}
 	if err != nil {
 		writeError(w, 400, "invalid request body")
+		return
+	}
+
+	if isQwenProfileModel(modelID) && len(canonicalBody) > maxNativeQwenRequestBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, errNativeQwenOversize.Error())
 		return
 	}
 
@@ -2280,6 +2359,31 @@ func (a *API) chatCompletion(w http.ResponseWriter, r *http.Request) {
 	// chat payloads; safety net for tool-using flows that reference files).
 	if err := a.scheduler.ValidateJobInputs(json.RawMessage(canonicalBody)); err != nil {
 		writeError(w, 400, err.Error())
+		return
+	}
+
+	// The exact Qwen native stream must carry live backend chunks: a full
+	// response cache cannot reproduce tool call deltas, reasoning or usage.
+	// Keep other model and non-stream cache paths unchanged.
+	if nativeQwen {
+		// Check the actual model rewrite before committing a scheduler job;
+		// the authenticated launch rechecks this against its retained model.
+		cfg, found := a.config.GetModel(modelID)
+		if !found {
+			writeError(w, 503, "native Qwen model unavailable")
+			return
+		}
+		if _, err := nativeQwenStreamBody(canonicalBody, cfg.AdapterParams["VLLM_MODEL"]); err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, errNativeQwenOversize) {
+				status = http.StatusRequestEntityTooLarge
+			}
+			writeError(w, status, err.Error())
+			return
+		}
+		setModelIdentityHeaders(w, req.Model, modelID, aliasUsed)
+		w.Header().Set("X-Arbiter-Cache", "bypass")
+		a.chatCompletionStreamRequested(w, r, modelID, canonicalBody, req.Model, source)
 		return
 	}
 
@@ -2414,6 +2518,10 @@ func (a *API) chatCompletionStream(w http.ResponseWriter, r *http.Request, model
 }
 
 func (a *API) chatCompletionStreamRequested(w http.ResponseWriter, r *http.Request, modelID string, body []byte, requestedModel string, source *JobSource) {
+	if requiresNativeQwenStream(modelID) && len(body) > maxNativeQwenRequestBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, errNativeQwenOversize.Error())
+		return
+	}
 	priority := a.scheduler.computePriority(modelID)
 	job, err := a.store.CreateJobWithRequestedModel(modelID, "chat-completion-stream", json.RawMessage(body), priority, requestedModel, WithSource(source))
 	if err != nil {
@@ -2433,12 +2541,32 @@ func (a *API) chatCompletionStreamRequested(w http.ResponseWriter, r *http.Reque
 		// Client gave up before we got a slot. The scheduler's handoff wait
 		// will time out; mark the job cancelled now so it doesn't sit as
 		// "running" forever once dispatched.
+		if requiresNativeQwenStream(modelID) {
+			// Publish the immutable terminal state before unregistering;
+			// a dispatcher retaining this buffered handoff must also see
+			// the abandonment rather than wait for the stream deadline.
+			if err := a.store.UpdateState(job.ID, "cancelled", WithFinishedAt(nowTS())); err != nil {
+				slog.Warn("cancel abandoned native stream job", "job_id", job.ID, "error", err)
+			}
+			handoff.doneCh <- errNativeQwenAbandoned
+			a.scheduler.UnregisterStreamHandoff(job.ID)
+			return
+		}
 		a.scheduler.UnregisterStreamHandoff(job.ID)
 		if err := a.store.UpdateState(job.ID, "cancelled", WithFinishedAt(nowTS())); err != nil {
 			slog.Warn("cancel abandoned stream job", "job_id", job.ID, "error", err)
 		}
 		return
 	case <-time.After(15 * time.Minute):
+		if requiresNativeQwenStream(modelID) {
+			if err := a.store.UpdateState(job.ID, "failed", WithError("queued >15min waiting for slot"), WithFinishedAt(nowTS())); err != nil {
+				slog.Warn("fail native stream job after queue timeout", "job_id", job.ID, "error", err)
+			}
+			handoff.doneCh <- errNativeQwenQueueTimeout
+			a.scheduler.UnregisterStreamHandoff(job.ID)
+			writeError(w, 504, "chat completion timed out waiting for slot")
+			return
+		}
 		a.scheduler.UnregisterStreamHandoff(job.ID)
 		if err := a.store.UpdateState(job.ID, "failed",
 			WithError("queued >15min waiting for slot"), WithFinishedAt(nowTS())); err != nil {
@@ -2449,7 +2577,12 @@ func (a *API) chatCompletionStreamRequested(w http.ResponseWriter, r *http.Reque
 	}
 
 	// Got a slot. Proxy SSE from the worker to the client, then signal done.
-	streamErr := proxyStreamFromInstance(w, r, inst, body)
+	var streamErr error
+	if requiresNativeQwenStream(modelID) {
+		streamErr = proxyNativeQwenStream(w, r, inst, body)
+	} else {
+		streamErr = proxyStreamFromInstance(w, r, inst, body)
+	}
 	handoff.doneCh <- streamErr
 }
 
@@ -2945,6 +3078,12 @@ func (a *API) startDrainShutdownMonitor() {
 }
 
 func (a *API) adminUnloadAll(w http.ResponseWriter, r *http.Request) {
+	a.configMutationMu.Lock()
+	defer a.configMutationMu.Unlock()
+	if a.mgr.anyResidencyLock() {
+		writeError(w, 409, errResidencyLocked.Error())
+		return
+	}
 	totalKilled := 0
 	models := a.config.ModelIDs()
 	// recreate=true preserves the instance shells (so subsequent preload still
@@ -3009,6 +3148,10 @@ type responseWriter struct {
 	http.ResponseWriter
 	status int
 }
+
+// Unwrap preserves ResponseController deadline and flush support through
+// the production logging middleware, including native SSE streaming.
+func (rw *responseWriter) Unwrap() http.ResponseWriter { return rw.ResponseWriter }
 
 func (rw *responseWriter) WriteHeader(code int) {
 	rw.status = code

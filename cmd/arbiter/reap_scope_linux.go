@@ -33,6 +33,11 @@ func killIfOwnedOrphan(pid, selfPid int, re *regexp.Regexp) bool {
 // workerReapable applies the ownership boundary documented on reapOwnedOrphans.
 // Anything that cannot be read from /proc is preserved.
 func workerReapable(pid, selfPid int, re *regexp.Regexp) bool {
+	group, groupKnown := procCgroup(pid)
+	if !groupKnown || qwenManagedCgroupMember(group) {
+		return false
+	}
+
 	if !re.MatchString(procCmdline(pid)) {
 		return false
 	}

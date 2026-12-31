@@ -1,6 +1,7 @@
 package main
 
 import (
+	"arbiter/internal/qwen4profile"
 	"fmt"
 	"maps"
 	"math"
@@ -110,6 +111,29 @@ var forbiddenAdapterKeys = map[string]bool{
 }
 
 func validateAdapterParams(projectRoot, modelID string, config ModelConfig) error {
+	if modelID == qwen4profile.ModelID {
+		if len(config.WorkerCmd) != 1 || config.WorkerCmd[0] != filepath.Join(projectRoot, "vllm-chat-worker") {
+			return adapterParamError(qwen4profile.ProfileKey, fmt.Errorf("Qwen4 requires exact repository chat worker"))
+		}
+		profile, err := qwen4profile.Parse(config.AdapterParams)
+		if err != nil {
+			return adapterParamError(qwen4profile.ProfileKey, err)
+		}
+		if err = profile.CheckLocalSnapshot(); err != nil {
+			return adapterParamError("VLLM_MODEL", err)
+		}
+		if config.AutoDownload != "" || (config.ModelPath != "" && config.ModelPath != profile.Model) ||
+			(len(config.Placements) != 0 && (len(config.Placements) != 1 || config.Placements[0] != "spark")) {
+			return adapterParamError(qwen4profile.ProfileKey, fmt.Errorf("Qwen4 is a pinned local Spark-only model without automatic download"))
+		}
+		if config.MaxInstances == nil || *config.MaxInstances < 0 || *config.MaxInstances > 1 ||
+			config.MaxConcurrent < 1 || int64(config.MaxConcurrent) > profile.Seqs ||
+			math.IsNaN(config.MemoryGB) || config.MemoryGB < 80 || config.MemoryGB > 90 ||
+			(config.PressureIndex != nil && !finiteRange(*config.PressureIndex, 0.125, 1)) {
+			return adapterParamError(qwen4profile.ProfileKey, fmt.Errorf("Qwen4 requires one or disabled instance, matching concurrency, pressure at least 0.125, and 80..90 GiB reservation"))
+		}
+		return nil
+	}
 	allowed := adapterParamPolicy(modelID, config)
 	if err := validateVllmLegacyTuningOverlap(config); err != nil {
 		return err

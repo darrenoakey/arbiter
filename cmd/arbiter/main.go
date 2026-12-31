@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -61,7 +62,6 @@ func main() {
 	// Kill any leftover worker subprocesses from a prior arbiter lifetime.
 	// If this arbiter was hard-killed, its workers survive as init-children
 	// and keep holding VRAM, which makes every subsequent model load fail.
-	reapOrphanWorkers()
 
 	// Find project root (directory containing go.mod)
 	projectRoot, _ := filepath.Abs(".")
@@ -116,6 +116,30 @@ func main() {
 
 	// Instance manager
 	mgr := NewInstanceManager(cfg, pythonBin, projectRoot)
+	// Recover the exact durable managed generation before any local GPU
+	// reservation or generic orphan processing. Other hosts/remote jobs
+	// remain available even when the prior local owner is unresolved.
+	if runtime.GOOS == "linux" {
+		boot, err := qwenBootID()
+		var ledger *qwenGenerationLedger
+		if err == nil {
+			ledger, err = openQwenGenerationLedger(projectRoot, boot)
+		}
+		if err != nil {
+			mgr.qwenRecoveryHeldGB = max(90, cfg.VRAMBudgetGB)
+			slog.Error("Qwen durable owner unavailable; GPU reservation held", "error", err)
+		} else {
+			mgr.qwenLedger = ledger
+			defer ledger.Close()
+			mgr.qwenRecoveryHeldGB = ledger.recoverPrior()
+			if mgr.qwenRecoveryHeldGB > 0 {
+				slog.Warn("prior Qwen generation remains accounted", "gb", mgr.qwenRecoveryHeldGB)
+			}
+		}
+		mgr.usedGB = mgr.qwenRecoveryHeldGB
+	}
+	reapOrphanWorkers()
+
 	setupInstances(cfg, mgr, pythonBin, projectRoot)
 
 	// Register job type mappings for LLM models (restored from config)
