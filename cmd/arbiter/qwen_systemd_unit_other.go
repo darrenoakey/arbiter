@@ -12,3 +12,5 @@ func (u *qwenManagedUnit) killAndProveEmpty() bool { return false }
 func (u *qwenManagedUnit) stopEmptyUnit() bool                                       { return false }
 func qwenBootID() (string, error)                                                    { return "", checkQwenSystemdRuntime() }
 func recoverQwenGeneration(qwenGenerationRecord, string, *qwenGenerationLedger) bool { return false }
+
+func recoverQwenEmptyGeneration(qwenGenerationRecord) bool { return false }

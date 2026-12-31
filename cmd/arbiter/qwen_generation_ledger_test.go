@@ -41,6 +41,16 @@ func TestQwen4DurableGenerationSurvivesRestart(t *testing.T) {
 	if l.record == nil || l.record.Name != name || l.record.Phase != "pending" || l.record.MemoryGB != 90 {
 		t.Fatal("pending record lost")
 	}
+	if held := l.recoverPriorWith(func(qwenGenerationRecord) bool { t.Fatal("pending sent to empty recovery"); return false },
+		func(r qwenGenerationRecord, _ string, _ *qwenGenerationLedger) bool {
+			if r.Phase != "pending" || r.Name != name {
+				t.Fatal("wrong pending owner")
+			}
+			return false
+		}); held != 90 || l.record == nil {
+		t.Fatal("unconfirmed pending owner erased")
+	}
+
 	// This test never asks the real systemd recovery to inspect a unit.
 	// Reboot identity differs; all prior physical processes are gone.
 	l.Close()
@@ -105,8 +115,35 @@ func TestQwen4DurableEmptyReceiptSurvivesCrash(t *testing.T) {
 	if err = l.bind(u); err != nil {
 		t.Fatal(err)
 	}
+	u.cgroupDevice = l.record.Device
+	u.cgroupInode = l.record.Inode
+	if held := l.recoverPriorWith(func(qwenGenerationRecord) bool { t.Fatal("bound sent to empty recovery"); return false },
+		func(r qwenGenerationRecord, _ string, _ *qwenGenerationLedger) bool {
+			if r.Phase != "bound" || r.Name != name {
+				t.Fatal("wrong bound owner")
+			}
+			return false
+		}); held != 85 || l.record == nil {
+		t.Fatal("unconfirmed bound owner erased")
+	}
+
+	if u.durableEmptyMatches() {
+		t.Fatal("bound record inferred as durable empty")
+	}
 	if err = l.markEmpty(u); err != nil {
 		t.Fatal(err)
+	}
+	if !u.durableEmptyMatches() {
+		t.Fatal("fsynced exact empty receipt not recognized")
+	}
+	u.cgroupInode++
+	if u.durableEmptyMatches() {
+		t.Fatal("receipt admitted another cgroup inode")
+	}
+	u.cgroupInode--
+	u.receipt.invocation = "00112233445566778899aabbccddeefe"
+	if u.durableEmptyMatches() {
+		t.Fatal("receipt admitted another invocation")
 	}
 	l.Close()
 	l, err = openQwenGenerationLedger(root, qwenTestBoot)
@@ -117,7 +154,24 @@ func TestQwen4DurableEmptyReceiptSurvivesCrash(t *testing.T) {
 	if l.record == nil || l.record.Phase != "empty" {
 		t.Fatal("durable proof missing")
 	}
-	if held := l.recoverPrior(); held != 0 || l.record != nil {
-		t.Fatal("verified empty generation still holds budget")
+	// Same boot must not discard the durable empty receipt until exact
+	// manager cleanup has been confirmed. A failed/missing manager proof
+	// leaves the charge unchanged and never calls bound/pending recovery.
+	noLive := func(qwenGenerationRecord, string, *qwenGenerationLedger) bool {
+		t.Fatal("empty generation sent to live recovery")
+		return false
 	}
+	if held := l.recoverPriorWith(func(r qwenGenerationRecord) bool { return false }, noLive); held != 85 || l.record == nil {
+		t.Fatal("unconfirmed manager cleanup erased empty owner")
+	}
+	exact := *l.record
+	if held := l.recoverPriorWith(func(r qwenGenerationRecord) bool {
+		if r != exact || r.Phase != "empty" {
+			t.Fatal("wrong generation offered for cleanup")
+		}
+		return true
+	}, noLive); held != 0 || l.record != nil {
+		t.Fatal("confirmed exact empty generation still holds budget")
+	}
+
 }

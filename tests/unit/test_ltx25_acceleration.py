@@ -528,5 +528,6 @@ def test_pinned_runtime_oracle_has_precise_audited_ownership():
         "tests/unit/test_deploy_readiness.py",
         "tests/unit/test_drain_wait.py",
         "tests/unit/test_no_cloud_video.py",
+        "tests/unit/test_spark_deploy_rollback.py",
     ]
     assert test_path not in select_tests(["src/arbiter/adapters/aesthetic_scorer.py"])

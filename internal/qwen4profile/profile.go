@@ -182,12 +182,15 @@ func RuntimeEnvironment(environ []string) []string {
 		"TZ": true, "TMPDIR": true, "PATH": true, "CUDA_VISIBLE_DEVICES": true, "NVIDIA_VISIBLE_DEVICES": true,
 		"ARBITER_MEMORY_GB": true,
 	}
-	out := make([]string, 0, len(allowed)+6)
+	out := make([]string, 0, len(allowed)+8)
 	for _, entry := range environ {
 		key, _, _ := strings.Cut(entry, "=")
 		if allowed[key] {
 			out = append(out, entry)
 		}
 	}
-	return append(out, "HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1", "VLLM_PLUGINS=", "PYTHONNOUSERSITE=1", "DO_NOT_TRACK=1", "VLLM_NO_USAGE_STATS=1", "TORCH_CUDA_ARCH_LIST=12.1")
+	// FlashInfer reads MAX_JOBS when constructing its Ninja command. Keep
+	// cold-load compilation bounded on Spark; inherited or adapter values
+	// must not override this profile-owned worker-child limit.
+	return append(out, "HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1", "VLLM_PLUGINS=", "PYTHONNOUSERSITE=1", "DO_NOT_TRACK=1", "VLLM_NO_USAGE_STATS=1", "TORCH_CUDA_ARCH_LIST=12.1", "MAX_JOBS=2")
 }

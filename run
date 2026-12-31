@@ -38,13 +38,27 @@ case "$CMD" in
         # python3.15 gained pydantic but not numpy/cv2, so a pydantic-only
         # probe picked it and every numpy test module failed to collect.
         PY=""
-        for cand in python3 python3.14; do
-            if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import pydantic, numpy, cv2, PIL, torch, xdist' >/dev/null 2>&1; then
-                PY="$cand"
-                break
+        # An explicitly supplied interpreter belongs to this check leg only;
+        # do not prepend its environment to PATH or affect the deployed hook.
+        if [ "${ARBITER_CHECK_PYTHON+x}" = x ]; then
+            PY="$ARBITER_CHECK_PYTHON"
+            if [[ "$PY" != /* ]] || [ ! -f "$PY" ] || [ ! -x "$PY" ]; then
+                echo "ARBITER_CHECK_PYTHON must be an absolute executable file" >&2
+                exit 1
             fi
-        done
-        [ -n "$PY" ] || PY="python3"
+            if ! "$PY" -c 'import pydantic, numpy, cv2, PIL, torch, xdist'; then
+                echo "ARBITER_CHECK_PYTHON cannot import the check dependencies" >&2
+                exit 1
+            fi
+        else
+            for cand in python3 python3.14; do
+                if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import pydantic, numpy, cv2, PIL, torch, xdist' >/dev/null 2>&1; then
+                    PY="$cand"
+                    break
+                fi
+            done
+            [ -n "$PY" ] || PY="python3"
+        fi
         echo "check python: $PY ($("$PY" -c 'import sys; print(sys.version.split()[0])'))"
         # A Python-only diff does not run the Go suite:
         # on 2026-10-01 that suite cold-downloaded modules three times in

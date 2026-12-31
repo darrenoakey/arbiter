@@ -47,11 +47,23 @@ fi
 
 SPARK=${SPARK:-darren@10.0.0.254}
 REMOTE=/home/darren/src/arbiter
+if [ "$SPARK" != "darren@10.0.0.254" ]; then
+    echo "ERROR: verified deployment is bound to the exact Spark target" >&2
+    exit 1
+fi
 
 cd "$(dirname "$0")"
 
+# Serialize cooperating deploys on the target before staging or drain. The
+# approved maintenance owner must separately exclude manual starts and all
+# out-of-protocol mutations; this is not an atomic lock with Auto operations.
+if [ -z "${ARBITER_DEPLOY_EXCLUSIVE:-}" ]; then
+    exec python3 scripts/verified_post_stop.py --deploy-exclusive
+fi
+python3 scripts/verified_post_stop.py --verify-deploy-lock "$ARBITER_DEPLOY_EXCLUSIVE"
+
 # Validate the optional local maintenance command before any drain can begin.
-python3 scripts/deploy_post_stop.py --validate
+python3 scripts/deploy_post_stop.py --validate --require-verified
 
 LTX25_RUNTIME="$(python3 scripts/build_ltx25_runtime.py build | tail -1)"
 LTX25_RELEASE="$(basename "$LTX25_RUNTIME")"
@@ -61,6 +73,7 @@ DEPLOY_DRAIN_TIMEOUT="${DEPLOY_DRAIN_TIMEOUT:-30}"
 DEPLOY_DRAIN_LEASE="${DEPLOY_DRAIN_LEASE:-300}"
 DRAIN_OWNED=0
 DRAIN_PROVEN=0
+ROLLBACK_RECEIPT=""
 drain_deadline=0
 
 # Stage timing: every deploy log line is prefixed with elapsed seconds so a
@@ -152,6 +165,10 @@ resume_if_aborted() {
             exit 1
         fi
     fi
+    if [ -n "$ROLLBACK_RECEIPT" ]; then
+        python3 scripts/verified_post_stop.py --discard-rollback "$ROLLBACK_RECEIPT" || \
+            echo "WARNING: exact prior binary retained; discard failed" >&2
+    fi
     exit "$rc"
 }
 
@@ -180,7 +197,8 @@ if [ "${DEPLOY_FORCE:-0}" != "1" ]; then
     remote_key="$(ssh -o ConnectTimeout=5 "$SPARK" "cat '$DEPLOY_KEY_PATH' 2>/dev/null" || true)"
     if [ -n "$remote_key" ] && [ "$remote_key" = "$DEPLOY_KEY" ] && \
         ssh "$SPARK" "python3 '$REMOTE/scripts/build_ltx25_runtime.py' verify-activation \
-            '$REMOTE/local/ltx25-runtimes/$LTX25_RELEASE' --config '$REMOTE/local/config.toml' >/dev/null 2>&1"; then
+            '$REMOTE/local/ltx25-runtimes/$LTX25_RELEASE' --config '$REMOTE/local/config.toml' >/dev/null 2>&1" && \
+        python3 scripts/verified_post_stop.py --verify-deployed; then
         echo "==> Spark already runs this exact tree ($DEPLOY_KEY) — skipping drain, build, sync, and bounce"
         # The one state heal the full path performs that a no-op deploy must
         # keep: a symlinked .venv python silently loses venv activation (see
@@ -452,12 +470,60 @@ if [ "$DRAIN_PROVEN" != "1" ]; then
     echo "ERROR: refusing to stop Arbiter without a validated owned-drain proof" >&2
     exit 1
 fi
+# Keep the previous approved runtime intact while validating storage and
+# retaining its exact currently running binary. The verified hook preflight
+# is read-only except a private hardlink receipt. Generic hooks are not
+# interpreted as an approval protocol.
+stage "Preflighting storage and retaining the approved prior binary..."
+if ! drain_request; then
+    echo "ERROR: cannot renew owned drain before deployment preflight" >&2
+    exit 1
+fi
+if ! ROLLBACK_RECEIPT="$(python3 scripts/deploy_post_stop.py --prepare-rollback --require-verified)"; then
+    echo "ERROR: preflight/approved-prior retention failed; aborting before stop" >&2
+    exit 1
+fi
+if ! [[ "$ROLLBACK_RECEIPT" =~ ^[0-9a-f]{32}:[0-9a-f]{64}:[0-9a-f]{64}$ ]]; then
+    echo "ERROR: invalid approved-prior rollback receipt" >&2
+    ROLLBACK_RECEIPT=""
+    exit 1
+fi
+# Preflight can take time; never use the earlier zero-active snapshot as
+# fresh stop authority. The already-owned lease must still be valid and
+# the current state must still prove zero active jobs.
+if ! final_state="$(wait_state 1)" || [ "${final_state%%$'\t'*}" != "drained" ]; then
+    echo "ERROR: owned drain no longer proves zero active jobs after preflight" >&2
+    exit 1
+fi
+
+if [ -n "$ROLLBACK_RECEIPT" ]; then
+    python3 scripts/verified_post_stop.py --verify-before-stop "$ROLLBACK_RECEIPT"
+fi
+
+rollback_approved_prior() {
+    rc=$?
+    if [ "$rc" -eq 0 ]; then rc=1; fi
+    trap - EXIT INT TERM HUP
+    if [ -n "$ROLLBACK_RECEIPT" ]; then
+        echo "==> Candidate was not approved; restoring exact previously approved binary (rc=$rc)"
+        if ! python3 scripts/verified_post_stop.py --restore-rollback "$ROLLBACK_RECEIPT"; then
+            echo "ERROR: approved-prior restoration not verified; backup retained" >&2
+            exit 1
+        fi
+    fi
+    # Successful recovery is not successful candidate deployment.
+    exit "$rc"
+}
+
 stage "Stopping arbiter on spark..."
 # Past this point the old process is going away, so an abort no longer needs a
 # resume call: the restarted arbiter starts undrained, and a drain request that
 # never got renewed expires server-side anyway.
 DRAIN_OWNED=0
-trap - EXIT INT TERM HUP
+trap rollback_approved_prior EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 ssh "$SPARK" "/home/darren/local/auto/run stop arbiter" 2>&1 | tail -1 || true
 
 # A terminated arbiter can remain in uninterruptible SQLite/filesystem I/O for
@@ -502,6 +568,46 @@ if [ "$port_wait_rc" -ne 0 ]; then
 fi
 echo "    port 8400 released"
 
+stage "Activating staged Arbiter binary for verified approval..."
+# Until approval succeeds, do not mutate Python, model configs, worker
+# binaries or LTX activation. The prior binary can therefore be put back
+# byte-for-byte into its still-compatible previous runtime.
+if [ -n "$ROLLBACK_RECEIPT" ]; then
+    python3 scripts/verified_post_stop.py --install-candidate "$ROLLBACK_RECEIPT"
+else
+    ssh "$SPARK" "set -e
+chmod +x $REMOTE/arbiter-go.new
+mv -f $REMOTE/arbiter-go.new $REMOTE/arbiter-go"
+fi
+
+stage "Running optional post-stop maintenance hook..."
+python3 scripts/deploy_post_stop.py --execute --require-verified --receipt "$ROLLBACK_RECEIPT"
+stage "Activating remaining staged worker binaries..."
+# The scp staging happened before the drain wait. Rename into place only now,
+# after the stop. A plain scp onto the live
+# path fails with ETXTBSY — reported by scp as `dest open "...": Failure` —
+# whenever any process still holds the old binary as its executable text. That
+# includes a stopped-but-unreaped process whose threads are wedged in
+# uninterruptible I/O (seen 2026-08-04: arbiter-go left as a zombie with live
+# threads stuck in CIFS path lookup after the //10.0.0.46/arbiter-data mount
+# wedged). rename(2) never opens the destination, so it swaps the directory
+# entry regardless and the old inode stays alive for whatever still references
+# it. Without this, the deploy stops arbiter, fails to upload, and cannot even
+# roll back — leaving production down until the host is power-cycled.
+if [ -n "$ROLLBACK_RECEIPT" ]; then
+    python3 scripts/verified_post_stop.py --install-workers "$ROLLBACK_RECEIPT"
+else
+    ssh "$SPARK" "set -e
+chmod +x $REMOTE/llm-worker.new $REMOTE/vllm-chat-worker.new $REMOTE/vllm-worker.new
+mv -f $REMOTE/llm-worker.new $REMOTE/llm-worker
+mv -f $REMOTE/vllm-chat-worker.new $REMOTE/vllm-chat-worker
+mv -f $REMOTE/vllm-worker.new $REMOTE/vllm-worker"
+fi
+
+# All four binaries were verified before config or Python mutation. Later
+# failure remains failed with the prior receipt retained, not auto-restarted.
+trap - EXIT INT TERM HUP
+
 stage "Ensuring .venv python is a real binary (not a symlink)..."
 # resolveTrustedPythonExecutable collapses the interpreter via EvalSymlinks to
 # block symlink-swap TOCTOU. If .venv/bin/python is a symlink to
@@ -522,29 +628,7 @@ ssh "$SPARK" "mkdir -p '$REMOTE/config/spark'"
 rsync -az config/spark/ "$SPARK:$REMOTE/config/spark/"
 ssh "$SPARK" "$REMOTE/.venv/bin/python -c 'import glob, json, os, pathlib; root=pathlib.Path(\"$REMOTE\"); path=root/\"local/config.json\"; data=json.loads(path.read_text()); models=data.setdefault(\"models\", {}); [models.update({pathlib.Path(f).name.replace(\".model.json\", \"\"): json.loads(pathlib.Path(f).read_text())}) for f in glob.glob(str(root/\"config/spark/*.model.json\")) if pathlib.Path(f).name not in {\"minimax-h3-local.model.json\", \"minimax-h3.model.json\"}]; existing=models.get(\"minimax-h3-local\") or {}; local=json.loads((root/\"config/spark/minimax-h3-local.model.json\").read_text()); worker=existing.get(\"worker_cmd\"); local.update({\"worker_cmd\": worker} if worker else {}); models[\"minimax-h3-local\"]=local; models.pop(\"minimax-h3\", None); temporary=path.with_name(\".config.spark-models.tmp\"); handle=temporary.open(\"w\"); json.dump(data, handle, indent=2); handle.write(\"\\n\"); handle.flush(); os.fsync(handle.fileno()); handle.close(); os.replace(temporary, path); descriptor=os.open(path.parent, os.O_RDONLY); os.fsync(descriptor); os.close(descriptor)'"
 
-stage "Activating staged binaries..."
-# The scp staging happened before the drain wait. Rename into place only now,
-# after the stop. A plain scp onto the live
-# path fails with ETXTBSY — reported by scp as `dest open "...": Failure` —
-# whenever any process still holds the old binary as its executable text. That
-# includes a stopped-but-unreaped process whose threads are wedged in
-# uninterruptible I/O (seen 2026-08-04: arbiter-go left as a zombie with live
-# threads stuck in CIFS path lookup after the //10.0.0.46/arbiter-data mount
-# wedged). rename(2) never opens the destination, so it swaps the directory
-# entry regardless and the old inode stays alive for whatever still references
-# it. Without this, the deploy stops arbiter, fails to upload, and cannot even
-# roll back — leaving production down until the host is power-cycled.
-ssh "$SPARK" "set -e
-chmod +x $REMOTE/arbiter-go.new $REMOTE/llm-worker.new $REMOTE/vllm-chat-worker.new $REMOTE/vllm-worker.new
-mv -f $REMOTE/arbiter-go.new $REMOTE/arbiter-go
-mv -f $REMOTE/llm-worker.new $REMOTE/llm-worker
-mv -f $REMOTE/vllm-chat-worker.new $REMOTE/vllm-chat-worker
-mv -f $REMOTE/vllm-worker.new $REMOTE/vllm-worker"
 
-# The stopped-window hook may approve the exact installed candidate artifact.
-# Never approve a staged or previous binary, and never start before it succeeds.
-stage "Running optional post-stop maintenance hook..."
-python3 scripts/deploy_post_stop.py --execute
 
 stage "Installing arbiter firewall guard..."
 # This guard is a host-level backstop, not an arbiter process, but it protects
@@ -570,6 +654,12 @@ LTX25_ROLLBACK="$REMOTE/local/.ltx25-activation-rollback"
 rollback_ltx25_activation() {
     rc=$?
     trap - EXIT INT TERM HUP
+    # A successfully requested start, failed health or uncertain transport
+    # may leave a live candidate. Never change its runtime config in place.
+    if [ "${START_ATTEMPTED:-0}" != "0" ] || ! python3 scripts/verified_post_stop.py --verify-stopped "$ROLLBACK_RECEIPT"; then
+        echo "ERROR: candidate startup attempted or stopped generation uncertain; retaining LTX activation and rollback receipt" >&2
+        exit "$rc"
+    fi
     echo "==> Restoring previous immutable LTX 2.5 runtime activation (rc=$rc)"
     if ! ssh "$SPARK" "python3 '$REMOTE/scripts/build_ltx25_runtime.py' rollback --config '$LTX25_CONFIG' --rollback-record '$LTX25_ROLLBACK'"; then
         echo "ERROR: failed to restore previous LTX 2.5 runtime activation" >&2
@@ -596,6 +686,7 @@ ssh "$SPARK" "python3 '$REMOTE/scripts/build_ltx25_runtime.py' activate \
 # though, so this deployment must abort rather than stop the replacement. The
 # activation rollback trap remains armed and restores the prior runtime config.
 start_out=""
+START_ATTEMPTED=1
 if ! start_out=$(ssh "$SPARK" "/home/darren/local/auto/run start arbiter" 2>&1); then
     if echo "$start_out" | grep -q "already running"; then
         abort_recovery_termination already-running || exit 1
@@ -610,14 +701,19 @@ stage "Waiting for health check..."
 for i in $(seq 1 20); do
     if curl -s --max-time 5 http://10.0.0.254:8400/v1/health 2>/dev/null | grep -q '"status":"ok"'; then
         echo "    healthy"
-        # Record the deployed content key so an identical repeat deploy
-        # (greenline's publish deploy) takes the fast path above. Never
-        # recorded on failure — a failed deploy must not arm the skip.
-        ssh "$SPARK" "printf '%s' '$DEPLOY_KEY' > '$DEPLOY_KEY_PATH'" \
-            || echo "    WARNING: could not record deploy key — next deploy takes the full path"
+        if [ -n "$ROLLBACK_RECEIPT" ]; then
+            python3 scripts/verified_post_stop.py --verify-deployed
+        fi
         ssh "$SPARK" "python3 '$REMOTE/scripts/build_ltx25_runtime.py' finalize-activation \
             --config '$LTX25_CONFIG' --rollback-record '$LTX25_ROLLBACK'"
+        # Marker is written only after the full verified runtime succeeds.
+        ssh "$SPARK" "printf '%s' '$DEPLOY_KEY' > '$DEPLOY_KEY_PATH'" \
+            || echo "    WARNING: could not record deploy key — next deploy takes the full path"
         trap - EXIT INT TERM HUP
+        if [ -n "$ROLLBACK_RECEIPT" ]; then
+            python3 scripts/verified_post_stop.py --discard-rollback "$ROLLBACK_RECEIPT" || \
+                echo "WARNING: exact approved-prior backup retained; discard failed" >&2
+        fi
         curl -s --max-time 5 http://10.0.0.254:8400/v1/health
         echo ""
         exit 0

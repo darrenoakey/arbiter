@@ -62,6 +62,12 @@ AUDITED: dict[str, frozenset[str]] = {
             "deploy-to-spark.sh",
         },
         "tests/unit/test_verified_post_stop.py": {"scripts/verified_post_stop.py"},
+        "tests/unit/test_spark_deploy_rollback.py": {
+            "scripts/spark_deploy_rollback.py",
+            "scripts/verified_post_stop.py",
+            "scripts/deploy_post_stop.py",
+            "deploy-to-spark.sh",
+        },
         "tests/unit/test_flux3_klein.py": set(),
         # __import__ of retained adapters; subprocesses import the registry
         # and run worker_main.

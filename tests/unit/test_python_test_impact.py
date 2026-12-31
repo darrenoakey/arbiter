@@ -93,6 +93,7 @@ def test_deploy_and_test_only_changes_have_bounded_ownership():
         "tests/unit/test_deploy_readiness.py",
         "tests/unit/test_drain_wait.py",
         "tests/unit/test_no_cloud_video.py",
+        "tests/unit/test_spark_deploy_rollback.py",
     ]
     assert select_tests(["tests/unit/test_aesthetic_batch.py"]) == [
         "tests/unit/test_aesthetic_batch.py",

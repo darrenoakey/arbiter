@@ -274,13 +274,18 @@ func (u *qwenManagedUnit) stopEmptyUnit() bool {
 		cmd := exec.CommandContext(ctx, "/usr/bin/systemctl", "--user", "show", "--no-pager", "--property="+strings.Join(qwenEmptyUnitProperties, ","), "--", u.name)
 		cmd.Env = qwenManagerEnv(os.Geteuid())
 		raw, err := cmd.Output()
-		if err == nil && qwenEmptyUnitMatches(u.receipt, string(raw), deleted) {
+		if err == nil && qwenEmptyUnitMatches(u.receipt, string(raw), deleted, u.durableEmptyMatches()) {
 			// Ensure the same physical proof is still valid at the
 			// transition. No manager stop if the generation was replaced
 			// or the cgroup lookup/identity became uncertain.
 			empty, err = u.empty()
 			if err != nil || !empty {
 				return false
+			}
+			if !qwenEmptyUnitMatches(u.receipt, string(raw), u.deletedDirectory(), u.durableEmptyMatches()) {
+				// A just-removed cgroup requires fresh manager metadata,
+				// never reuse the pre-removal ControlGroup receipt.
+				continue
 			}
 			cmd = exec.CommandContext(ctx, "/usr/bin/systemctl", "--user", "stop", "--", u.name)
 			cmd.Env = qwenManagerEnv(os.Geteuid())
@@ -304,6 +309,49 @@ func qwenBootID() (string, error) {
 		return "", fmt.Errorf("invalid kernel boot identity")
 	}
 	return id, nil
+}
+
+// A same-boot persisted Phase=empty is the previous daemon's successful
+// fsynced exact kernel-empty proof. The original FD is gone on restart;
+// only this already-certified generation may use a fresh lookup to prove
+// its original path absent on the same kernel cgroup2fs mount/device.
+func qwenEmptyOriginalCgroupAbsent(r qwenGenerationRecord) bool {
+	if !qwenRecordValid(r) || r.Phase != "empty" || !validQwenControlGroup(r.Name, r.OwnerUID, r.Cgroup) {
+		return false
+	}
+	boot, e := qwenBootID()
+	if e != nil || boot != r.Boot {
+		return false
+	}
+	var fs unix.Statfs_t
+	var mount, atPath unix.Stat_t
+	if unix.Statfs(qwenCgroupRoot, &fs) != nil || fs.Type != unix.CGROUP2_SUPER_MAGIC ||
+		unix.Stat(qwenCgroupRoot, &mount) != nil || uint64(mount.Dev) != r.Device {
+		return false
+	}
+	path := filepath.Join(qwenCgroupRoot, strings.TrimPrefix(r.Cgroup, "/"))
+	return unix.Lstat(path, &atPath) == unix.ENOENT
+}
+
+func recoverQwenEmptyGeneration(r qwenGenerationRecord) bool {
+	if !qwenEmptyOriginalCgroupAbsent(r) {
+		return false
+	}
+	receipt := qwenUnitReceipt{r.Name, r.Invocation, r.Cgroup, r.MainPID}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return qwenRecoverEmptyManager(ctx, receipt, func() bool { return qwenEmptyOriginalCgroupAbsent(r) },
+		func(ctx context.Context) (string, error) {
+			cmd := exec.CommandContext(ctx, "/usr/bin/systemctl", "--user", "show", "--no-pager",
+				"--property="+strings.Join(qwenEmptyUnitProperties, ","), "--", r.Name)
+			cmd.Env = qwenManagerEnv(os.Geteuid())
+			raw, err := cmd.Output()
+			return string(raw), err
+		}, func(ctx context.Context) error {
+			cmd := exec.CommandContext(ctx, "/usr/bin/systemctl", "--user", "stop", "--", r.Name)
+			cmd.Env = qwenManagerEnv(os.Geteuid())
+			return cmd.Run()
+		})
 }
 
 // Recovery targets exclusively the ledger's exact unpredictable unit. A

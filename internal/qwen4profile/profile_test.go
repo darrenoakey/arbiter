@@ -60,7 +60,7 @@ func TestProfileRejectsUnsafeVariants(t *testing.T) {
 		"VLLM_BIN": "/tmp/evil", "VLLM_EXTRA_ARGS": "--trust-remote-code", "VLLM_MODEL": "RedHatAI/Qwen4", "VLLM_MODEL_REVISION": "main",
 		"VLLM_MAX_MODEL_LEN": "32769", "LLM_CTX_SIZE": "1", "VLLM_MAX_NUM_SEQS": "9", "VLLM_MAX_NUM_BATCHED_TOKENS": "32769",
 		"VLLM_KV_CACHE_MEMORY_BYTES": "17179869185", "VLLM_GPU_MEMORY_UTILIZATION": "0.66", "VLLM_MTP_TOKENS": "4",
-		"VLLM_PROFILE": "qwen4-vision", "VLLM_QUANTIZATION": "awq", "VLLM_READY_TIMEOUT_SEC": "1801",
+		"VLLM_PROFILE": "qwen4-vision", "VLLM_QUANTIZATION": "awq", "VLLM_READY_TIMEOUT_SEC": "1801", "MAX_JOBS": "2",
 	} {
 		t.Run(key, func(t *testing.T) {
 			p := params(t)
@@ -110,6 +110,24 @@ func TestRuntimeEnvironmentNoCredentialsOrPlugins(t *testing.T) {
 	for _, v := range []string{"HOME=/home/test", "HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1", "VLLM_PLUGINS=", "PYTHONNOUSERSITE=1"} {
 		if !slices.Contains(out, v) {
 			t.Fatal(v)
+		}
+	}
+}
+
+func TestRuntimeEnvironmentBoundsFlashInferJobs(t *testing.T) {
+	for _, inherited := range [][]string{
+		nil,
+		{"PATH=/safe", "MAX_JOBS=48", "MAX_JOBS=1", "MAX_JOBS=", "MAX_JOBS=2"},
+	} {
+		out := RuntimeEnvironment(inherited)
+		var jobs []string
+		for _, entry := range out {
+			if strings.HasPrefix(entry, "MAX_JOBS=") {
+				jobs = append(jobs, entry)
+			}
+		}
+		if !slices.Equal(jobs, []string{"MAX_JOBS=2"}) {
+			t.Fatalf("expected exactly one profile-owned compiler limit, got %v", jobs)
 		}
 	}
 }

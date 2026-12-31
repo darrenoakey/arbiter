@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // A unit name is generated once per process generation; never caller-selected.
@@ -139,7 +141,8 @@ type qwenManagedUnit struct {
 	receipt                   qwenUnitReceipt
 	mainStart                 string
 	dir                       *os.File
-	cgroupDevice, cgroupInode uint64 // exact identity captured from the live pinned cgroup2fs directory
+	cgroupDevice, cgroupInode uint64                // exact identity captured from the live pinned cgroup2fs directory
+	emptyRecord               *qwenGenerationRecord // only set after exact ledger markEmpty fsync succeeds
 }
 
 func qwenManagedCommand(worker *exec.Cmd) (*exec.Cmd, *qwenManagedUnit, error) {
@@ -177,34 +180,111 @@ func qwenDeletedDirectoryProof(expected, link string, beforeDevice, beforeInode,
 // Verification-only manager identity after the physical kernel proof. The
 // qualified systemd255 service remains active/exited with MainPID=0 and
 // the same InvocationID; it clears ControlGroup after removing its node.
-var qwenEmptyUnitProperties = []string{"Id", "InvocationID", "ControlGroup", "MainPID", "LoadState", "ActiveState", "SubState", "Transient", "Type", "ExitType", "Restart"}
+var qwenEmptyUnitProperties = []string{"Id", "InvocationID", "ControlGroup", "MainPID", "LoadState", "ActiveState", "SubState", "Transient", "Type", "ExitType", "Restart", "Result"}
 
-func qwenEmptyUnitMatches(r qwenUnitReceipt, raw string, deleted bool) bool {
-	if len(raw) > 8192 || !validQwenUnitName(r.name) || !validQwenInvocation(r.invocation) {
+func (u *qwenManagedUnit) durableEmptyMatches() bool {
+	if u == nil || u.emptyRecord == nil {
 		return false
+	}
+	r := u.emptyRecord
+	return qwenRecordValid(*r) && r.Phase == "empty" && r.Name == u.name && r.Name == u.receipt.name &&
+		r.Invocation == u.receipt.invocation && r.Cgroup == u.receipt.cgroup &&
+		r.MainPID == u.receipt.mainPID && r.MainStart == u.mainStart &&
+		r.Device == u.cgroupDevice && r.Inode == u.cgroupInode
+}
+
+// Parse exact bounded manager properties; omitted empty-valued fields
+// and unexpected/duplicate keys are never equivalent to a receipt.
+func qwenParseEmptyUnitFields(raw string) (map[string]string, bool) {
+	if len(raw) > 8192 {
+		return nil, false
 	}
 	expectedKeys := make(map[string]bool)
 	for _, key := range qwenEmptyUnitProperties {
 		expectedKeys[key] = true
 	}
-
 	fields := map[string]string{}
 	for _, line := range strings.Split(strings.TrimSuffix(raw, "\n"), "\n") {
 		k, v, ok := strings.Cut(line, "=")
 		if !ok || !expectedKeys[k] {
-			return false
+			return nil, false
 		}
 		if _, dup := fields[k]; dup {
-			return false
+			return nil, false
 		}
 		fields[k] = v
 	}
+	return fields, len(fields) == len(qwenEmptyUnitProperties)
+}
+
+func qwenEmptyUnitMatches(r qwenUnitReceipt, raw string, deleted, durableEmpty bool) bool {
+	if !validQwenUnitName(r.name) || !validQwenInvocation(r.invocation) {
+		return false
+	}
+	fields, ok := qwenParseEmptyUnitFields(raw)
+	if !ok {
+		return false
+	}
+
 	expectedGroup := r.cgroup
 	if deleted {
 		expectedGroup = ""
 	}
+	normalExit := fields["ActiveState"] == "active" && fields["SubState"] == "exited" && fields["Result"] == "success"
+	// A killed cgroup's native service may be failed/signal, not
+	// active/exited. Accept only the actual qualified terminal state,
+	// after the exact kernel deletion and durable empty receipt.
+	signalExit := deleted && durableEmpty && fields["ActiveState"] == "failed" && fields["SubState"] == "failed" && fields["Result"] == "signal"
 	return len(fields) == len(qwenEmptyUnitProperties) &&
-		fields["Id"] == r.name && fields["InvocationID"] == r.invocation && fields["ControlGroup"] == expectedGroup &&
-		fields["MainPID"] == "0" && fields["LoadState"] == "loaded" && fields["ActiveState"] == "active" && fields["SubState"] == "exited" &&
+		(normalExit || signalExit) && fields["Id"] == r.name && fields["InvocationID"] == r.invocation && fields["ControlGroup"] == expectedGroup &&
+		fields["MainPID"] == "0" && fields["LoadState"] == "loaded" &&
 		fields["Transient"] == "yes" && fields["Type"] == "exec" && fields["ExitType"] == "cgroup" && fields["Restart"] == "no"
+}
+
+// Actual systemd255 positively reports this exact tuple after the
+// transient unit has stopped and been garbage collected. No command
+// error, blank output, missing field or another unit is absence proof.
+func qwenAbsentUnitMatches(name, raw string) bool {
+	if !validQwenUnitName(name) {
+		return false
+	}
+	fields, ok := qwenParseEmptyUnitFields(raw)
+	return ok && fields["Id"] == name && fields["LoadState"] == "not-found" &&
+		fields["ActiveState"] == "inactive" && fields["SubState"] == "dead" &&
+		fields["MainPID"] == "0" && fields["ControlGroup"] == "" && fields["InvocationID"] == "" &&
+		fields["Transient"] == "no" && fields["Type"] == "" && fields["ExitType"] == "main" && fields["Restart"] == "no" && fields["Result"] == "success"
+}
+
+// Recovery of a previously fsynced empty generation requires an observed
+// manager retirement, not merely a successful stop command. Stop at most
+// once, then only observe the same generated unit until it is explicitly
+// not-found. Caller supplies exact original kernel absence and fixed
+// manager operations under a bounded context.
+func qwenRecoverEmptyManager(ctx context.Context, r qwenUnitReceipt,
+	originalAbsent func() bool, show func(context.Context) (string, error), stop func(context.Context) error) bool {
+	stopped := false
+	for {
+		if ctx.Err() != nil || !originalAbsent() {
+			return false
+		}
+		raw, err := show(ctx)
+		if err == nil && qwenAbsentUnitMatches(r.name, raw) {
+			return originalAbsent()
+		}
+		if !stopped && err == nil && qwenEmptyUnitMatches(r, raw, true, true) {
+			if !originalAbsent() || ctx.Err() != nil {
+				return false
+			}
+			if stop(ctx) != nil {
+				return false
+			}
+			stopped = true
+			continue // fresh manager read; successful stop is not proof of GC
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }

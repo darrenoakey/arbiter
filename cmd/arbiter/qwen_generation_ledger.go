@@ -252,13 +252,19 @@ func (l *qwenGenerationLedger) bind(u *qwenManagedUnit) error {
 func (l *qwenGenerationLedger) markEmpty(u *qwenManagedUnit) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	u.emptyRecord = nil
 	if l.record == nil || l.record.Name != u.name || (l.record.Phase != "bound" && l.record.Phase != "empty") ||
 		l.record.Invocation != u.receipt.invocation || l.record.Cgroup != u.receipt.cgroup {
 		return fmt.Errorf("Qwen empty proof does not match durable owner")
 	}
 	r := *l.record
 	r.Phase = "empty"
-	return l.write(r)
+	// Do not expose a durable receipt on an uncertain rename/fsync.
+	if err := l.write(r); err != nil {
+		return err
+	}
+	u.emptyRecord = &r
+	return nil
 }
 
 func (l *qwenGenerationLedger) retire(name string) error {
@@ -280,14 +286,33 @@ func (l *qwenGenerationLedger) retire(name string) error {
 // Startup happens under the lifetime owner lock, before GPU reservations.
 // An unresolved record is charged at its exact prior configured memory.
 func (l *qwenGenerationLedger) recoverPrior() float64 {
+	return l.recoverPriorWith(recoverQwenEmptyGeneration, recoverQwenGeneration)
+}
+
+// Tests inject only explicit synthetic manager recovery outcomes, never
+// probe a production service. Production uses the exact Linux authority.
+func (l *qwenGenerationLedger) recoverPriorWith(
+	recoverEmpty func(qwenGenerationRecord) bool,
+	recoverLive func(qwenGenerationRecord, string, *qwenGenerationLedger) bool,
+) float64 {
 	if l.record == nil {
 		return 0
 	}
 	r := *l.record
-	if r.Boot != l.boot || r.Phase == "empty" || recoverQwenGeneration(r, filepath.Dir(filepath.Dir(l.path)), l) {
-		if l.retire(r.Name) == nil {
-			return 0
-		}
+	retired := false
+	switch {
+	case r.Boot != l.boot:
+		// A different kernel boot cannot contain the old process/manager unit.
+		retired = true
+	case r.Phase == "empty":
+		// Prior fsynced kernel proof authorizes recovery of this exact
+		// completed generation, not inference about any other service.
+		retired = recoverEmpty(r)
+	default:
+		retired = recoverLive(r, filepath.Dir(filepath.Dir(l.path)), l)
+	}
+	if retired && l.retire(r.Name) == nil {
+		return 0
 	}
 	return r.MemoryGB
 }

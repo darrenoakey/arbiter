@@ -7,6 +7,7 @@ suite cannot see that diff; selecting it anyway was the 113s check.
 from __future__ import annotations
 
 import importlib.util
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -120,3 +121,19 @@ def test_recorded_lazy_config_commit_skips_go():
         check=True,
     )
     assert via_run.stdout.split() == ["python"]
+
+
+def test_explicit_check_python_fails_before_any_check_or_deploy(tmp_path):
+    failing = tmp_path / "missing-imports"
+    failing.write_text("#!/bin/sh\nexit 7\n")
+    failing.chmod(0o755)
+    for value, diagnostic in (("", "absolute executable file"),
+                              ("relative/python", "absolute executable file"),
+                              (str(tmp_path / "absent"), "absolute executable file"),
+                              (str(failing), "cannot import the check dependencies")):
+        result = subprocess.run(["/bin/bash", str(ROOT / "run"), "check"],
+                                env={**os.environ, "ARBITER_CHECK_PYTHON": value},
+                                capture_output=True, text=True, timeout=10)
+        assert result.returncode == 1
+        assert diagnostic in result.stderr
+        assert "check impact:" not in result.stdout
