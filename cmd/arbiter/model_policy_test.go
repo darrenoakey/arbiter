@@ -271,7 +271,16 @@ func TestWorkerPolicyAllowsEveryBuiltInAdapter(t *testing.T) {
 	root := t.TempDir()
 	for modelID := range trustedPythonAdapters {
 		t.Run(modelID, func(t *testing.T) {
-			if err := validateModelWorkerPolicy(root, modelID, ModelConfig{}, true); err != nil {
+			cfg := ModelConfig{}
+			if modelID == "intentional-moe-experiment" {
+				// This explicitly owner-scoped experiment requires its actual
+				// fixed profile; the generic empty profile must remain denied.
+				cfg = intentionalMoEProfileFixture(root)
+				if validateModelWorkerPolicy(root, modelID, ModelConfig{}, true) == nil {
+					t.Fatal("fixed experiment accepted empty profile")
+				}
+			}
+			if err := validateModelWorkerPolicy(root, modelID, cfg, true); err != nil {
 				t.Fatalf("built-in adapter rejected: %v", err)
 			}
 		})

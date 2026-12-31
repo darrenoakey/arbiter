@@ -203,6 +203,7 @@ var trustedPythonAdapters = map[string]string{
 	"rvc-train":                    "rvc",
 	"voice-fit":                    "voxsmith",
 	"qlabs-noise-train":            "qlabsnoise",
+	"intentional-moe-experiment":   "routing-decide",
 	"music-generate":               "music-generate",
 	"yue2":                         "yue2",
 	"photo-enhance":                "photo-enhance",
@@ -381,6 +382,18 @@ func cloudVideoRendererDenied(modelID string, cfg ModelConfig) error {
 }
 
 func validateModelWorkerPolicy(projectRoot, modelID string, cfg ModelConfig, requiresLocal bool) error {
+	if modelID == "intentional-moe-experiment" {
+		if !requiresLocal || cfg.MemoryGB != 6 || cfg.MaxConcurrent != 1 ||
+			cfg.MaxInstances == nil || *cfg.MaxInstances < 0 || *cfg.MaxInstances > 1 ||
+			cfg.MaxRuntimeSec != 900 || cfg.KeepAliveSec != 15 || cfg.PressureIndex == nil || *cfg.PressureIndex != 1 ||
+			cfg.AutoDownload != "" || cfg.ModelPath != "/mnt/t9/models/smollm2-135m-intentional-moe-12fd25f7" ||
+			len(cfg.Placements) != 1 || cfg.Placements[0] != LocalHost ||
+			cfg.RemoteEnabledOrDefault() || !cfg.NoRemoteSpillOrDefault() || cfg.Group ||
+			cfg.ConflictGroup != "" || len(cfg.AdapterParams) != 0 || len(cfg.WorkerCmd) != 4 {
+			return untrustedWorkerPolicyError(modelID, "expected exact single fixed local experiment profile")
+		}
+	}
+
 	if err := cloudVideoRendererDenied(modelID, cfg); err != nil {
 		return err
 	}
@@ -520,6 +533,10 @@ func rejectDisabledStillImage(jobType, modelID string) error {
 // job type into a different adapter invocation. Variants are explicit: LTX2
 // video stages and the supported talking-head adapters remain available.
 func validateJobModelCompatibility(jobType, modelID string) error {
+	if (jobType == "intentional-moe-experiment" || modelID == "intentional-moe-experiment") && jobType != modelID {
+		return fmt.Errorf("intentional MoE experiment requires its exact job type and model")
+	}
+
 	if err := rejectDisabledStillImage(jobType, modelID); err != nil {
 		return err
 	}

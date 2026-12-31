@@ -225,6 +225,7 @@ def test_adapter_package_import_is_clean_strict_and_complete():
         "id-lora",
         "id-lora-encode",
         "insightface",
+        "intentional-moe-experiment",
         "iris-3b",
         "latentsync",
         "lora-train",

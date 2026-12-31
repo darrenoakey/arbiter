@@ -62,6 +62,7 @@ _ADAPTER_MODULES = (
     "nimble_score",
     "clef_score",
     "qlabs_noise_train",
+    "intentional_moe_experiment",
     "voice_bench_minicpmo",
     "voice_bench_moshi",
     "voice_bench_kyutai",

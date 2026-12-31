@@ -91,6 +91,7 @@ class JobType(str, Enum):
     CLEF_SCORE = "clef-score"
     CLEF_FLASH_SCORE = "clef-flash-score"
     QLABS_NOISE_TRAIN = "qlabs-noise-train"
+    INTENTIONAL_MOE_EXPERIMENT = "intentional-moe-experiment"
     VOICE_BENCH_MOSHI = "voice-bench-moshi"
     VOICE_BENCH_KYUTAI = "voice-bench-kyutai"
     VOICE_BENCH_MINICPMO = "voice-bench-minicpmo"
@@ -153,6 +154,7 @@ JOB_TYPE_TO_MODEL: dict[str, str] = {
     "clef-score": "clef-scorer",
     "clef-flash-score": "clef-flash-scorer",
     "qlabs-noise-train": "qlabs-noise-train",
+    "intentional-moe-experiment": "intentional-moe-experiment",
     "mini-agi-read": "mini-agi",
     "voice-bench-moshi": "voice-bench-moshi",
     "voice-bench-kyutai": "voice-bench-kyutai",
@@ -766,6 +768,13 @@ class MiniAgiReadParams(BaseModel):
     samples: bool = True
 
 
+class IntentionalMoEExperimentParams(BaseModel):
+    """One fixed synthetic experiment; no caller-supplied model/data/parameters."""
+
+    model_config = ConfigDict(extra="forbid")
+    force: bool = False
+
+
 class QlabsNoiseTrainParams(BaseModel):
     """Train the fixed 37.7M qlabs noise model (D512 L8 H8 vocab4096).
 
@@ -987,6 +996,7 @@ JOB_TYPE_PARAMS: dict[str, type[BaseModel]] = {
     "clef-score": ClefScoreParams,
     "clef-flash-score": ClefScoreParams,
     "qlabs-noise-train": QlabsNoiseTrainParams,
+    "intentional-moe-experiment": IntentionalMoEExperimentParams,
     "mini-agi-read": MiniAgiReadParams,
     "voice-bench-moshi": VoiceBenchParams,
     "voice-bench-kyutai": VoiceBenchParams,

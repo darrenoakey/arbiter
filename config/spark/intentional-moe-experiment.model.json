@@ -1,0 +1,24 @@
+{
+  "auto_download": "",
+  "avg_inference_ms": 300000,
+  "group": false,
+  "keep_alive_seconds": 15,
+  "load_ms": 20000,
+  "max_concurrent": 1,
+  "max_instances": 0,
+  "max_runtime_seconds": 900,
+  "memory_gb": 6,
+  "model_path": "/mnt/t9/models/smollm2-135m-intentional-moe-12fd25f7",
+  "pressure_index": 1.0,
+  "placements": [
+    "spark"
+  ],
+  "remote_enabled": false,
+  "no_remote_spill": true,
+  "worker_cmd": [
+    "/home/darren/src/arbiter/venvs/routing-decide/bin/python",
+    "-m",
+    "arbiter.worker_main",
+    "intentional-moe-experiment"
+  ]
+}

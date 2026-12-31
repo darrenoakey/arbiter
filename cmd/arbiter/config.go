@@ -404,6 +404,7 @@ var JobTypeToModel = map[string]string{
 	"rvc-convert":                      "rvc-convert",
 	"voice-fit":                        "voice-fit",
 	"qlabs-noise-train":                "qlabs-noise-train",
+	"intentional-moe-experiment":       "intentional-moe-experiment",
 	"music-generate":                   "music-generate",
 	"music-generate-yue2":              "yue2",
 	"reference-image-edit":             referenceImageEditModel,
